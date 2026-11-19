@@ -185,7 +185,8 @@ Behavior:
 - Initial hover: **500 mm above the first detected hand**
 - Tracking height: **200 mm above the hand**
 - Speed is halved when the target is within **50 mm** of any workspace limit
-- Targets are clamped to `config.WORKSPACE_LIMITS`
+- Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
+- Initial detection is stabilized; follow commands are smoothed, step-limited, and only sent when the arm is idle
 
 Run it with a D435 and robot connected:
 
@@ -200,7 +201,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-`08` uses its own `R_TCP_CAM` / `T_TCP_CAM` placeholders; replace those with measured values for accurate tracking.
+`08` uses its own eye-in-hand `R_TCP_CAM` / `T_TCP_CAM`; the current translation is `[50, 0, 100]` mm, while the rotation is still a placeholder. Confirm the calibration and set `CALIBRATION_CONFIRMED = True` before enabling real-arm motion. Mock runs are allowed without that confirmation.
 
 ## Safety
 

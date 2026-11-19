@@ -16,8 +16,9 @@ Assumptions:
 - "50 cm above initial position" is interpreted as an initial hover pose
   500 mm above the first detected hand.  Change HAND_Z_OFFSET_INITIAL if you
   meant the robot's own start pose instead.
-- R_TCP_CAM / T_TCP_CAM are placeholders; replace them with measured
-  calibration before running on hardware.
+- T_TCP_CAM uses the stated +50 mm X / +100 mm Z in TCP axes; verify the signs.
+- R_TCP_CAM is a placeholder; confirm the camera-to-TCP orientation before
+  enabling real-arm motion with CALIBRATION_CONFIRMED.
 """
 
 import os
@@ -26,8 +27,9 @@ import math
 import cv2
 import numpy as np
 
-from robot_utils import connect_robot, safe_shutdown, is_within_limits
-from config import WORKSPACE_LIMITS, JOINT_READY_POSE, DEFAULT_TCP_SPEED
+from robot_utils import connect_robot, safe_shutdown
+from config import WORKSPACE_LIMITS
+from mock_xarm import MockXArmAPI
 
 # Try importing RealSense SDK; fail gracefully with a clear message.
 try:
@@ -45,7 +47,10 @@ R_TCP_CAM = np.array([
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0],
 ])
-T_TCP_CAM = np.array([0.0, 0.0, 0.0])
+T_TCP_CAM = np.array([50.0, 0.0, 100.0])  # stated camera offset in TCP coordinates, mm
+
+# Keep real-arm motion disabled until R_TCP_CAM and the offset signs are verified.
+CALIBRATION_CONFIRMED = False
 
 # Optional TCP-to-suction-nozzle XY offset in millimeters.
 TOOL_OFFSET_XY = (0.0, 0.0)
@@ -55,13 +60,18 @@ TOOL_OFFSET_XY = (0.0, 0.0)
 # -----------------------------------------------------------------------------
 HAND_Z_OFFSET_INITIAL = 500.0   # first hover height above detected hand
 HAND_Z_OFFSET_TRACK   = 200.0   # constant follow height above hand
+FOLLOW_TCP_SPEED      = 40.0    # conservative tracking speed, mm/s
 LIMIT_SLOW_MARGIN     = 50.0    # slow down within this distance of any limit
 SLOWDOWN_FACTOR       = 0.5
 MIN_DEPTH_M           = 0.05    # ignore depth readings below 5 cm
-TARGET_DEADZONE_MM    = 5.0     # do not re-command if target moved < 5 mm
-MIN_COMMAND_INTERVAL  = 0.10    # seconds between motion commands
+TARGET_DEADZONE_MM    = 10.0    # ignore smaller changes
+MIN_COMMAND_INTERVAL  = 0.25    # seconds between motion commands
+MAX_COMMAND_STEP_MM   = 30.0    # limit each asynchronous move
+TARGET_FILTER_ALPHA   = 0.2     # low-pass target smoothing
+STABLE_INITIAL_FRAMES = 5       # require stable hand depth before first move
+INITIAL_STABILITY_MM  = 40.0    # reject initial detections that jump this far
 
-# MediaPipe Tasks model path (only used if the legacy Solutions API is absent).
+# MediaPipe Tasks model path.
 HAND_MODEL_PATH = os.getenv("HAND_MODEL_PATH", "hand_landmarker.task")
 
 # Standard 21-point MediaPipe hand connections, used by the Tasks backend.
@@ -185,15 +195,28 @@ def camera_to_robot_coordinates(cam_point_m, tcp_pose):
     return float(robot_point[0]), float(robot_point[1]), float(robot_point[2])
 
 
-def clamp_to_workspace(x, y, z):
-    """Clamp a target so it never violates the safety boundaries."""
-    x = max(WORKSPACE_LIMITS["x_min"], min(WORKSPACE_LIMITS["x_max"], x))
-    y = max(WORKSPACE_LIMITS["y_min"], min(WORKSPACE_LIMITS["y_max"], y))
-    z = max(WORKSPACE_LIMITS["z_min"], min(WORKSPACE_LIMITS["z_max"], z))
-    return x, y, z
+def within_workspace(point):
+    """Return whether an XYZ target is inside configured limits, without clamping."""
+    x, y, z = point
+    return (
+        WORKSPACE_LIMITS["x_min"] <= x <= WORKSPACE_LIMITS["x_max"] and
+        WORKSPACE_LIMITS["y_min"] <= y <= WORKSPACE_LIMITS["y_max"] and
+        WORKSPACE_LIMITS["z_min"] <= z <= WORKSPACE_LIMITS["z_max"]
+    )
 
 
-def speed_for_target(x, y, z, base_speed=DEFAULT_TCP_SPEED):
+def limit_target_step(current_xyz, goal_xyz, max_step_mm=MAX_COMMAND_STEP_MM):
+    """Limit one command's translation to avoid sudden jumps from bad detections."""
+    current = np.asarray(current_xyz, dtype=float)
+    goal = np.asarray(goal_xyz, dtype=float)
+    delta = goal - current
+    distance = float(np.linalg.norm(delta))
+    if distance > max_step_mm:
+        delta *= max_step_mm / distance
+    return tuple(current + delta)
+
+
+def speed_for_target(x, y, z, base_speed=FOLLOW_TCP_SPEED):
     """Return base_speed halved when the target is close to any workspace limit."""
     margins = [
         x - WORKSPACE_LIMITS["x_min"], WORKSPACE_LIMITS["x_max"] - x,
@@ -259,22 +282,26 @@ def main():
     print(f"[INFO] Intrinsics: fx={intrinsics.fx:.1f}, fy={intrinsics.fy:.1f}, "
           f"ppx={intrinsics.ppx:.1f}, ppy={intrinsics.ppy:.1f}")
 
-    # -------------------------------------------------------------------------
-    # Connect to robot (real or mock)
-    # -------------------------------------------------------------------------
     arm = connect_robot()
-    current_target = None
-    last_command_time = 0.0
-
+    pipeline_started = True
     try:
-        # ---------------------------------------------------------------------
-        # Wait for the first hand detection, then move to the initial hover pose
-        # ---------------------------------------------------------------------
+        if not isinstance(arm, MockXArmAPI) and not CALIBRATION_CONFIRMED:
+            print("[ABORT] Eye-in-hand calibration is not confirmed.")
+            print("Verify R_TCP_CAM and T_TCP_CAM, then set CALIBRATION_CONFIRMED = True.")
+            return
+
         print("\n[INFO] Show your hand to the camera. Initial hover will be "
-              f"{HAND_Z_OFFSET_INITIAL:.0f} mm above the first detected hand.")
+              f"{HAND_Z_OFFSET_INITIAL:.0f} mm above it.")
+        print("[INFO] Targets outside the workspace are rejected, not clamped.")
+        print(f"[CALIBRATION] T_TCP_CAM={T_TCP_CAM.tolist()} mm; "
+              f"R_TCP_CAM identity={np.array_equal(R_TCP_CAM, np.eye(3))}")
         print("[INFO] Press 'q' or ESC to stop.\n")
 
-        initial_hover_set = False
+        initial_samples = []
+        initial_hover_target = None
+        initial_hover_reached = False
+        filtered_target = None
+        last_command_time = 0.0
         window_name = "Hand Following - RealSense"
         cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
 
@@ -290,87 +317,120 @@ def main():
             rgb_image = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
             timestamp_ms = int(time.time() * 1000)
 
-            # Eye-in-hand: the camera moves with the TCP, so use the current pose.
+            # Eye-in-hand: transform each camera measurement using the pose
+            # corresponding to the current robot position.
             code, tcp_pose = arm.get_position()
             if code != 0:
                 print(f"[WARN] Could not read TCP pose (code={code}); skipping frame.")
                 continue
 
             pixel, landmarks = tracker.detect(rgb_image, timestamp_ms)
+            goal_target = None
+            status = "Show hand to camera"
 
             if pixel is not None:
                 cx, cy = pixel
                 depth_m = robust_depth_at(depth_frame, cx, cy, width, height)
-
                 tracker.draw(color_image, landmarks)
                 cv2.drawMarker(color_image, (cx, cy), (0, 0, 255),
                                cv2.MARKER_CROSS, 16, 2)
 
                 if depth_m > 0:
-                    cam_x, cam_y, cam_z = deproject_to_camera_frame(
-                        intrinsics, cx, cy, depth_m
+                    cam_point = deproject_to_camera_frame(intrinsics, cx, cy, depth_m)
+                    hand_xyz = camera_to_robot_coordinates(cam_point, tcp_pose)
+                    hand_target = (
+                        hand_xyz[0] + TOOL_OFFSET_XY[0],
+                        hand_xyz[1] + TOOL_OFFSET_XY[1],
+                        hand_xyz[2],
                     )
-                    hand_x, hand_y, hand_z = camera_to_robot_coordinates(
-                        (cam_x, cam_y, cam_z), tcp_pose
-                    )
+                    status = f"Hand base XYZ: {hand_xyz[0]:.0f}, {hand_xyz[1]:.0f}, {hand_xyz[2]:.0f} mm"
 
-                    info = (f"Hand robot: ({hand_x:.0f}, {hand_y:.0f}, {hand_z:.0f}) mm"
-                            f" | depth={depth_m:.3f} m")
-                    cv2.putText(color_image, info, (15, 25),
+                    if initial_hover_target is None:
+                        if within_workspace((hand_target[0], hand_target[1],
+                                             hand_target[2] + HAND_Z_OFFSET_INITIAL)):
+                            sample = np.asarray(hand_xyz, dtype=float)
+                            if initial_samples:
+                                sample_center = np.median(np.asarray(initial_samples), axis=0)
+                                if np.linalg.norm(sample - sample_center) > INITIAL_STABILITY_MM:
+                                    initial_samples.clear()
+                            initial_samples.append(sample)
+                            initial_samples = initial_samples[-STABLE_INITIAL_FRAMES:]
+                            status = f"Stabilizing initial hand position: {len(initial_samples)}/{STABLE_INITIAL_FRAMES}"
+                            if len(initial_samples) >= STABLE_INITIAL_FRAMES:
+                                stable_hand = np.median(np.asarray(initial_samples), axis=0)
+                                initial_hover_target = (
+                                    float(stable_hand[0] + TOOL_OFFSET_XY[0]),
+                                    float(stable_hand[1] + TOOL_OFFSET_XY[1]),
+                                    float(stable_hand[2] + HAND_Z_OFFSET_INITIAL),
+                                )
+                                print(f"[INIT] Stable hover target: {initial_hover_target} mm")
+                        else:
+                            initial_samples.clear()
+                            status = "Initial hover target outside workspace; no motion"
+                    elif not initial_hover_reached:
+                        goal_target = initial_hover_target
+                        if math.dist(tcp_pose[:3], initial_hover_target) <= TARGET_DEADZONE_MM:
+                            initial_hover_reached = True
+                            filtered_target = None
+                            goal_target = None
+                            status = "Initial hover reached; following hand"
+                        else:
+                            status = "Moving to initial hover"
+                    else:
+                        raw_target = (
+                            hand_target[0],
+                            hand_target[1],
+                            hand_target[2] + HAND_Z_OFFSET_TRACK,
+                        )
+                        if within_workspace(raw_target):
+                            if filtered_target is None:
+                                filtered_target = raw_target
+                            else:
+                                filtered_target = tuple(
+                                    (1.0 - TARGET_FILTER_ALPHA) * old + TARGET_FILTER_ALPHA * new
+                                    for old, new in zip(filtered_target, raw_target)
+                                )
+                            goal_target = filtered_target
+                            status = "Following hand"
+                        else:
+                            status = "Hand target outside workspace; holding position"
+
+                    if goal_target is not None and within_workspace(goal_target):
+                        now = time.time()
+                        if now - last_command_time >= MIN_COMMAND_INTERVAL:
+                            state_code, state = arm.get_state()
+                            if state_code != 0:
+                                status = f"Robot state read failed ({state_code}); holding"
+                            elif state == 1:
+                                status = "Arm moving; waiting before next target"
+                            elif state in (3, 4):
+                                print(f"[ABORT] Robot is paused/stopping (state={state}).")
+                                break
+                            else:
+                                command_target = limit_target_step(
+                                    tcp_pose[:3], goal_target
+                                )
+                                if (within_workspace(command_target) and
+                                        math.dist(tcp_pose[:3], command_target) > TARGET_DEADZONE_MM):
+                                    speed = speed_for_target(*command_target)
+                                    result = arm.set_position(
+                                        x=command_target[0], y=command_target[1], z=command_target[2],
+                                        roll=180.0, pitch=0.0, yaw=0.0,
+                                        speed=speed, wait=False,
+                                    )
+                                    if result == 0:
+                                        last_command_time = now
+                                        status += f" | command {speed:.0f} mm/s"
+                                    else:
+                                        status = f"Motion command rejected ({result}); holding"
+                                else:
+                                    status = "At target"
+
+                    cv2.putText(color_image, f"Depth: {depth_m:.3f} m", (15, 25),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
-                    if not initial_hover_set:
-                        # Initial pose: 500 mm above the first detected hand.
-                        target_x = hand_x + TOOL_OFFSET_XY[0]
-                        target_y = hand_y + TOOL_OFFSET_XY[1]
-                        target_z = hand_z + HAND_Z_OFFSET_INITIAL
-                        target_x, target_y, target_z = clamp_to_workspace(
-                            target_x, target_y, target_z
-                        )
-                        if not is_within_limits(target_x, target_y, target_z):
-                            print("[ABORT] Initial hover target is outside workspace limits!")
-                            break
-
-                        print(f"[INIT] Hand at robot base: ({hand_x:.1f}, {hand_y:.1f}, "
-                              f"{hand_z:.1f}) mm")
-                        print(f"[INIT] Moving to initial hover: ({target_x:.1f}, "
-                              f"{target_y:.1f}, {target_z:.1f}) mm")
-                        arm.set_position(
-                            x=target_x, y=target_y, z=target_z,
-                            roll=180.0, pitch=0.0, yaw=0.0,
-                            speed=DEFAULT_TCP_SPEED, wait=True,
-                        )
-                        current_target = (target_x, target_y, target_z)
-                        initial_hover_set = True
-                        last_command_time = time.time()
-                    else:
-                        # Follow mode: stay 200 mm above the hand.
-                        target_x = hand_x + TOOL_OFFSET_XY[0]
-                        target_y = hand_y + TOOL_OFFSET_XY[1]
-                        target_z = hand_z + HAND_Z_OFFSET_TRACK
-                        target_x, target_y, target_z = clamp_to_workspace(
-                            target_x, target_y, target_z
-                        )
-
-                        speed = speed_for_target(target_x, target_y, target_z)
-
-                        now = time.time()
-                        moved_enough = (
-                            current_target is None or
-                            math.dist(current_target, (target_x, target_y, target_z))
-                            > TARGET_DEADZONE_MM
-                        )
-                        if moved_enough and (now - last_command_time) >= MIN_COMMAND_INTERVAL:
-                            print(f"[FOLLOW] Target: ({target_x:.1f}, {target_y:.1f}, "
-                                  f"{target_z:.1f}) mm | speed={speed:.1f} mm/s")
-                            arm.set_position(
-                                x=target_x, y=target_y, z=target_z,
-                                roll=180.0, pitch=0.0, yaw=0.0,
-                                speed=speed, wait=False,
-                            )
-                            current_target = (target_x, target_y, target_z)
-                            last_command_time = now
-
+            cv2.putText(color_image, status, (15, 50),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)
             cv2.imshow(window_name, color_image)
             key = cv2.waitKey(1) & 0xFF
             if key == ord('q') or key == 27:
@@ -382,7 +442,8 @@ def main():
         print("\n[INFO] Stopped by user.")
     finally:
         print("[INFO] Stopping camera...")
-        pipeline.stop()
+        if pipeline_started:
+            pipeline.stop()
         cv2.destroyAllWindows()
         tracker.close()
         safe_shutdown(arm)
