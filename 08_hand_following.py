@@ -110,11 +110,26 @@ class TasksHandTracker:
         )
         self.landmarker = vision.HandLandmarker.create_from_options(options)
         self.last_timestamp = -1
+        self.last_side = 0
+        self.last_pad_x = 0
+        self.last_pad_y = 0
 
     def detect(self, rgb_image, timestamp_ms):
+        height, width = rgb_image.shape[:2]
+        side = max(height, width)
+        self.last_pad_x = (side - width) // 2
+        self.last_pad_y = (side - height) // 2
+        self.last_side = side
+
+        square_image = np.zeros((side, side, 3), dtype=rgb_image.dtype)
+        square_image[
+            self.last_pad_y:self.last_pad_y + height,
+            self.last_pad_x:self.last_pad_x + width,
+        ] = rgb_image
+
         mp_image = self.mp.Image(
             image_format=self.mp.ImageFormat.SRGB,
-            data=rgb_image,
+            data=square_image,
         )
 
         # detect_for_video requires strictly increasing timestamps.
@@ -127,19 +142,31 @@ class TasksHandTracker:
 
         landmarks = result.hand_landmarks[0]
         lm = landmarks[9]  # middle finger MCP
-        h, w = rgb_image.shape[:2]
-        return (int(lm.x * w), int(lm.y * h)), landmarks
+        cx = int(lm.x * side) - self.last_pad_x
+        cy = int(lm.y * side) - self.last_pad_y
+        if not (0 <= cx < width and 0 <= cy < height):
+            return None, None
+        return (cx, cy), landmarks
 
     def draw(self, image, landmarks):
         if landmarks is None:
             return
 
-        h, w = image.shape[:2]
-        points = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
+        height, width = image.shape[:2]
+        points = [
+            (int(lm.x * self.last_side) - self.last_pad_x,
+             int(lm.y * self.last_side) - self.last_pad_y)
+            for lm in landmarks
+        ]
         for start, end in HAND_CONNECTIONS:
-            cv2.line(image, points[start], points[end], (0, 255, 0), 2)
+            x1, y1 = points[start]
+            x2, y2 = points[end]
+            if (0 <= x1 < width and 0 <= y1 < height and
+                    0 <= x2 < width and 0 <= y2 < height):
+                cv2.line(image, points[start], points[end], (0, 255, 0), 2)
         for point in points:
-            cv2.circle(image, point, 3, (0, 0, 255), -1)
+            if 0 <= point[0] < width and 0 <= point[1] < height:
+                cv2.circle(image, point, 3, (0, 0, 255), -1)
 
     def close(self):
         self.landmarker.close()
