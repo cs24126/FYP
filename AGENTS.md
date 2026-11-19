@@ -25,9 +25,11 @@ python 06_realsense_depth_measurement.py   # needs D435 on USB 3.0; q/ESC exits
 
 - Units are degrees + millimeters (`IS_RADIAN = False`). `get_position()`/`set_position()` order is `[x, y, z, roll, pitch, yaw]`; tool pointing straight down is `(180, 0, 0)`.
 - Cartesian targets must pass `is_within_limits()` from `config.WORKSPACE_LIMITS` (X min 150, Z floor 60 mm). Never descend below `z_min`.
-- Camera output is meters; convert to mm before robot commands. `R_CAM_TO_BASE` / `T_CAM_TO_BASE` in `07_vision_guided_pick_and_place.py` are placeholder calibration constants, not measured values.
-- Keep `06` independent of the robot and `07` independent of a live camera (it uses a hardcoded detected point).
-- New tutorials: name `08_*.py`, follow the `main()` + `if __name__ == "__main__"` + `try/finally safe_shutdown(arm)` pattern.
+- Camera output is meters; convert to mm before robot commands. `R_CAM_TO_BASE` / `T_CAM_TO_BASE` in `07_vision_guided_pick_and_place.py` are placeholder calibration constants, not measured values. `TOOL_OFFSET_XY` is a fixed-camera nozzle offset, not an eye-in-hand transform.
+- Keep `06` independent of the robot. `07` uses live square detection by default; `USE_LIVE_CAMERA=0` selects the hardcoded demo point.
+- `08` supports both the legacy MediaPipe `solutions` API and the newer Tasks `HandLandmarker`; the Tasks backend needs `hand_landmarker.task` via `HAND_MODEL_PATH`.
+- Continuous tracking loops are the only place `wait=False` is appropriate; throttle commands as `08` does.
+- New tutorials: name `09_*.py`, follow the `main()` + `if __name__ == "__main__"` + `try/finally safe_shutdown(arm)` pattern.
 
 ## Known inconsistency
 

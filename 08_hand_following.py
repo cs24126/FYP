@@ -1,10 +1,15 @@
 """
 Example 08: Real-Time Hand Following (RealSense D435 + xArm 6)
 ---------------------------------------------------------------
-Tracks a hand in 3D using MediaPipe Hands + RealSense depth, transforms the
-hand position into robot base coordinates, and moves the TCP so it stays a
-fixed height above the hand.  Speed is reduced when the target approaches the
-workspace boundaries.
+Tracks a hand in 3D using MediaPipe + RealSense depth, transforms the hand
+position into robot base coordinates, and moves the TCP so it stays a fixed
+height above the hand.  Speed is reduced near the workspace boundaries.
+
+MediaPipe backends:
+- Legacy Solutions API, when available.
+- New Tasks API (HandLandmarker), when the legacy API is missing.
+  The Tasks backend needs a hand_landmarker.task model file.  Set
+  HAND_MODEL_PATH or place the file in the repo root.
 
 Assumptions:
 - Fixed eye-to-hand camera (same setup as 07).
@@ -12,36 +17,15 @@ Assumptions:
 - "50 cm above initial position" is interpreted as an initial hover pose
   500 mm above the first detected hand.  Change HAND_Z_OFFSET_INITIAL if you
   meant the robot's own start pose instead.
-- R_CAM_TO_BASE / T_CAM_TO_BASE are placeholders; replace with your measured
+- R_CAM_TO_BASE / T_CAM_TO_BASE are placeholders; replace them with measured
   calibration before running on hardware.
 """
 
+import os
 import time
 import math
 import cv2
 import numpy as np
-
-# MediaPipe's public "solutions" attribute is missing in some installations.
-# Import the submodules directly so the script works on more versions.
-try:
-    from mediapipe.python.solutions import hands as mp_hands
-    from mediapipe.python.solutions import drawing_utils as mp_drawing
-    MEDIAPIPE_ERROR = None
-except ImportError as exc:
-    try:
-        from mediapipe.solutions import hands as mp_hands
-        from mediapipe.solutions import drawing_utils as mp_drawing
-        MEDIAPIPE_ERROR = None
-    except ImportError:
-        try:
-            import mediapipe as mp
-            mp_hands = mp.solutions.hands
-            mp_drawing = mp.solutions.drawing_utils
-            MEDIAPIPE_ERROR = None
-        except (ImportError, AttributeError) as inner_exc:
-            mp_hands = None
-            mp_drawing = None
-            MEDIAPIPE_ERROR = inner_exc
 
 from robot_utils import connect_robot, safe_shutdown, is_within_limits
 from config import WORKSPACE_LIMITS, JOINT_READY_POSE, DEFAULT_TCP_SPEED
@@ -62,6 +46,9 @@ R_CAM_TO_BASE = np.array([
 ])
 T_CAM_TO_BASE = np.array([300.0, 0.0, 600.0])  # mm
 
+# Optional TCP-to-suction-nozzle XY offset in millimeters.
+TOOL_OFFSET_XY = (0.0, 0.0)
+
 # -----------------------------------------------------------------------------
 # Following parameters (all in mm unless noted)
 # -----------------------------------------------------------------------------
@@ -72,6 +59,144 @@ SLOWDOWN_FACTOR       = 0.5
 MIN_DEPTH_M           = 0.05    # ignore depth readings below 5 cm
 TARGET_DEADZONE_MM    = 5.0     # do not re-command if target moved < 5 mm
 MIN_COMMAND_INTERVAL  = 0.10    # seconds between motion commands
+
+# MediaPipe Tasks model path (only used if the legacy Solutions API is absent).
+HAND_MODEL_PATH = os.getenv("HAND_MODEL_PATH", "hand_landmarker.task")
+
+# Standard 21-point MediaPipe hand connections, used by the Tasks backend.
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (17, 18), (18, 19), (19, 20),
+    (0, 17),
+]
+
+
+class LegacyHandTracker:
+    """MediaPipe Hands using the legacy mp.solutions API."""
+
+    def __init__(self, mp_hands, mp_drawing):
+        self.mp_hands = mp_hands
+        self.mp_drawing = mp_drawing
+        self.hands = mp_hands.Hands(
+            static_image_mode=False,
+            max_num_hands=1,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        )
+
+    def detect(self, rgb_image, timestamp_ms):
+        results = self.hands.process(rgb_image)
+        if not results.multi_hand_landmarks:
+            return None, None
+
+        landmarks = results.multi_hand_landmarks[0]
+        lm = landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_MCP]
+        h, w = rgb_image.shape[:2]
+        return (int(lm.x * w), int(lm.y * h)), landmarks
+
+    def draw(self, image, landmarks):
+        if landmarks is not None:
+            self.mp_drawing.draw_landmarks(
+                image, landmarks, self.mp_hands.HAND_CONNECTIONS
+            )
+
+    def close(self):
+        self.hands.close()
+
+
+class TasksHandTracker:
+    """MediaPipe HandLandmarker using the newer mediapipe.tasks API."""
+
+    def __init__(self, model_path=HAND_MODEL_PATH):
+        import mediapipe as mp
+        from mediapipe.tasks import python as mp_python
+        from mediapipe.tasks.python import vision
+
+        self.mp = mp
+        self.model_path = model_path
+
+        if not os.path.exists(self.model_path):
+            raise FileNotFoundError(
+                f"MediaPipe Tasks model not found: {self.model_path}. "
+                "Download hand_landmarker.task and/or set HAND_MODEL_PATH."
+            )
+
+        base_options = mp_python.BaseOptions(model_asset_path=self.model_path)
+        options = vision.HandLandmarkerOptions(
+            base_options=base_options,
+            running_mode=vision.RunningMode.VIDEO,
+            num_hands=1,
+        )
+        self.landmarker = vision.HandLandmarker.create_from_options(options)
+        self.last_timestamp = -1
+
+    def detect(self, rgb_image, timestamp_ms):
+        mp_image = self.mp.Image(
+            image_format=self.mp.ImageFormat.SRGB,
+            data=rgb_image,
+        )
+
+        # detect_for_video requires strictly increasing timestamps.
+        timestamp_ms = max(int(timestamp_ms), self.last_timestamp + 1)
+        self.last_timestamp = timestamp_ms
+
+        result = self.landmarker.detect_for_video(mp_image, timestamp_ms)
+        if not result.hand_landmarks:
+            return None, None
+
+        landmarks = result.hand_landmarks[0]
+        lm = landmarks[9]  # middle finger MCP
+        h, w = rgb_image.shape[:2]
+        return (int(lm.x * w), int(lm.y * h)), landmarks
+
+    def draw(self, image, landmarks):
+        if landmarks is None:
+            return
+
+        h, w = image.shape[:2]
+        points = [(int(lm.x * w), int(lm.y * h)) for lm in landmarks]
+        for start, end in HAND_CONNECTIONS:
+            cv2.line(image, points[start], points[end], (0, 255, 0), 2)
+        for point in points:
+            cv2.circle(image, point, 3, (0, 0, 255), -1)
+
+    def close(self):
+        self.landmarker.close()
+
+
+def create_hand_tracker():
+    """Create the first available MediaPipe hand tracker."""
+    try:
+        from mediapipe.python.solutions import hands as mp_hands
+        from mediapipe.python.solutions import drawing_utils as mp_drawing
+        return LegacyHandTracker(mp_hands, mp_drawing)
+    except ImportError:
+        pass
+
+    try:
+        from mediapipe.solutions import hands as mp_hands
+        from mediapipe.solutions import drawing_utils as mp_drawing
+        return LegacyHandTracker(mp_hands, mp_drawing)
+    except ImportError:
+        pass
+
+    try:
+        import mediapipe as mp
+        return LegacyHandTracker(mp.solutions.hands, mp.solutions.drawing_utils)
+    except (ImportError, AttributeError):
+        pass
+
+    try:
+        return TasksHandTracker()
+    except Exception as exc:
+        raise RuntimeError(
+            "MediaPipe hand tracking is unavailable. The legacy 'solutions' "
+            "API was not found and the Tasks backend could not start: "
+            f"{exc}"
+        ) from exc
 
 
 def camera_to_robot_coordinates(cam_point_m):
@@ -96,8 +221,7 @@ def speed_for_target(x, y, z, base_speed=DEFAULT_TCP_SPEED):
         y - WORKSPACE_LIMITS["y_min"], WORKSPACE_LIMITS["y_max"] - y,
         z - WORKSPACE_LIMITS["z_min"], WORKSPACE_LIMITS["z_max"] - z,
     ]
-    min_margin = min(margins)
-    if min_margin < LIMIT_SLOW_MARGIN:
+    if min(margins) < LIMIT_SLOW_MARGIN:
         return base_speed * SLOWDOWN_FACTOR
     return base_speed
 
@@ -123,14 +247,6 @@ def deproject_to_camera_frame(intrinsics, u, v, depth_m):
     return point[0], point[1], point[2]
 
 
-def find_hand_pixel(frame_width, frame_height, hand_landmarks):
-    """Return the pixel coordinates of the palm center (middle finger MCP)."""
-    lm = hand_landmarks.landmark[mp_hands.HandLandmark.MIDDLE_FINGER_MCP]
-    cx = int(lm.x * frame_width)
-    cy = int(lm.y * frame_height)
-    return cx, cy
-
-
 def main():
     print("=" * 65)
     print(" xArm 6: Example 08 - Hand Following")
@@ -140,11 +256,12 @@ def main():
         print("\n[ERROR] pyrealsense2 is not installed. Run: pip install pyrealsense2")
         return
 
-    if mp_hands is None:
-        print(f"\n[ERROR] MediaPipe Hands could not be imported: {MEDIAPIPE_ERROR}")
-        print("Make sure no local file/folder named 'mediapipe' shadows the package.")
-        print("Check the install with:")
-        print("  python -c \"import mediapipe as m; print(m.__version__, m.__file__)\"")
+    try:
+        tracker = create_hand_tracker()
+    except Exception as exc:
+        print(f"\n[ERROR] {exc}")
+        print("If you are using the MediaPipe Tasks backend, download")
+        print("hand_landmarker.task and set HAND_MODEL_PATH to its path.")
         return
 
     # -------------------------------------------------------------------------
@@ -162,16 +279,6 @@ def main():
     intrinsics = color_profile.get_intrinsics()
     print(f"[INFO] Intrinsics: fx={intrinsics.fx:.1f}, fy={intrinsics.fy:.1f}, "
           f"ppx={intrinsics.ppx:.1f}, ppy={intrinsics.ppy:.1f}")
-
-    # -------------------------------------------------------------------------
-    # Initialize MediaPipe Hands
-    # -------------------------------------------------------------------------
-    hands = mp_hands.Hands(
-        static_image_mode=False,
-        max_num_hands=1,
-        min_detection_confidence=0.5,
-        min_tracking_confidence=0.5,
-    )
 
     # -------------------------------------------------------------------------
     # Connect to robot (real or mock)
@@ -202,11 +309,11 @@ def main():
 
             color_image = np.asanyarray(color_frame.get_data())
             rgb_image = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
-            results = hands.process(rgb_image)
+            timestamp_ms = int(time.time() * 1000)
+            pixel, landmarks = tracker.detect(rgb_image, timestamp_ms)
 
-            if results.multi_hand_landmarks:
-                hand_landmarks = results.multi_hand_landmarks[0]
-                cx, cy = find_hand_pixel(width, height, hand_landmarks)
+            if pixel is not None:
+                cx, cy = pixel
                 depth_m = robust_depth_at(depth_frame, cx, cy, width, height)
 
                 if depth_m > 0:
@@ -243,6 +350,11 @@ def main():
                         target_x, target_y, target_z = clamp_to_workspace(
                             hand_x, hand_y, hand_z + HAND_Z_OFFSET_TRACK
                         )
+
+                        # Compensate for a suction nozzle offset from the TCP.
+                        target_x += TOOL_OFFSET_XY[0]
+                        target_y += TOOL_OFFSET_XY[1]
+
                         speed = speed_for_target(target_x, target_y, target_z)
 
                         now = time.time()
@@ -262,16 +374,14 @@ def main():
                             current_target = (target_x, target_y, target_z)
                             last_command_time = now
 
-                    # Visualization
-                    mp_drawing.draw_landmarks(
-                        color_image, hand_landmarks, mp_hands.HAND_CONNECTIONS
-                    )
-                    cv2.drawMarker(color_image, (cx, cy), (0, 0, 255),
-                                   cv2.MARKER_CROSS, 16, 2)
-                    info = (f"Hand robot: ({hand_x:.0f}, {hand_y:.0f}, {hand_z:.0f}) mm"
-                            f" | depth={depth_m:.3f} m")
-                    cv2.putText(color_image, info, (15, 25),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                # Visualization
+                tracker.draw(color_image, landmarks)
+                cv2.drawMarker(color_image, (cx, cy), (0, 0, 255),
+                               cv2.MARKER_CROSS, 16, 2)
+                info = (f"Hand robot: ({hand_x:.0f}, {hand_y:.0f}, {hand_z:.0f}) mm"
+                        f" | depth={depth_m:.3f} m")
+                cv2.putText(color_image, info, (15, 25),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
             cv2.imshow(window_name, color_image)
             key = cv2.waitKey(1) & 0xFF
@@ -286,7 +396,7 @@ def main():
         print("[INFO] Stopping camera...")
         pipeline.stop()
         cv2.destroyAllWindows()
-        hands.close()
+        tracker.close()
         safe_shutdown(arm)
 
 
