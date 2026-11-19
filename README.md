@@ -161,7 +161,7 @@ P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
 P_base = R_base_tcp * P_tcp + T_base_tcp
 ```
 
-`R_TCP_CAM` and `T_TCP_CAM` describe the camera pose relative to the TCP. `07` currently sets `T_TCP_CAM` to `[50, 0, 100]` mm based on the stated X/Z offsets; these signs are assumed positive in TCP axes and must be verified against the physical mount. `R_TCP_CAM` is still a placeholder and must match the camera's actual orientation before running on hardware.
+`R_TCP_CAM` and `T_TCP_CAM` describe the camera pose relative to the TCP. `07` and `08` currently assume `T_TCP_CAM = [50, 0, -100]` mm: +50 mm TCP-X and the camera 100 mm above the TCP when the tool points down. Verify the signs against the physical mount. `R_TCP_CAM` is still a placeholder and must match the camera's actual orientation before running on hardware.
 
 The RealSense D435i field of view is handled by the camera intrinsics: `06` aligns depth to color and uses `rs2_deproject_pixel_to_point()` to convert the detected pixel and measured depth into camera-frame XYZ. Do not add a separate FOV scaling factor.
 
@@ -178,7 +178,7 @@ By default, `07` streams the D435, detects a square, and shows combined RGB + de
 - Reads the median depth around the palm
 - Deprojects the pixel to a 3D camera point
 - Transforms the point to robot base coordinates using the current TCP pose
-- Moves the TCP to stay a fixed height above the hand
+- Moves the TCP to keep the hand on the camera optical axis and at a fixed height
 
 Behavior:
 
@@ -202,7 +202,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-`08` uses its own eye-in-hand `R_TCP_CAM` / `T_TCP_CAM`; the current translation is `[50, 0, 100]` mm, while the rotation is still a placeholder. Confirm the calibration and set `CALIBRATION_CONFIRMED = True` before enabling real-arm motion. Mock runs are allowed without that confirmation.
+`08` computes an absolute TCP target that places the hand on the camera optical axis while keeping the TCP at the requested height. The preview marks the image principal point and hand pixel so centering error is visible. Confirm the calibration and set `CALIBRATION_CONFIRMED = True` before enabling real-arm motion. Mock runs are allowed without that confirmation.
 
 ## Safety
 

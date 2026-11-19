@@ -16,7 +16,8 @@ Assumptions:
 - "50 cm above initial position" is interpreted as an initial hover pose
   500 mm above the first detected hand.  Change HAND_Z_OFFSET_INITIAL if you
   meant the robot's own start pose instead.
-- T_TCP_CAM uses the stated +50 mm X / +100 mm Z in TCP axes; verify the signs.
+- T_TCP_CAM assumes the camera is +50 mm TCP-X and 100 mm above the TCP
+  (TCP-Z = -100 mm when the tool points down); verify the signs physically.
 - R_TCP_CAM is a placeholder; confirm the camera-to-TCP orientation before
   enabling real-arm motion with CALIBRATION_CONFIRMED.
 """
@@ -40,30 +41,28 @@ except ImportError:
 # -----------------------------------------------------------------------------
 # Eye-in-hand calibration (PLACEHOLDERS - replace with measured values)
 # -----------------------------------------------------------------------------
-# Camera pose relative to the robot TCP.  T_TCP_CAM includes the camera's
-# X/Y/Z offset from the gripper, in millimeters.
+# Camera pose relative to the robot TCP.  The Z sign assumes the camera is
+# mounted above the TCP when the tool points down; verify this physically.
 R_TCP_CAM = np.array([
     [1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0],
 ])
-T_TCP_CAM = np.array([50.0, 0.0, 100.0])  # stated camera offset in TCP coordinates, mm
+T_TCP_CAM = np.array([50.0, 0.0, -100.0])  # optical center in TCP coordinates, mm
 
 # Keep real-arm motion disabled until R_TCP_CAM and the offset signs are verified.
 CALIBRATION_CONFIRMED = False
-
-# Optional TCP-to-suction-nozzle XY offset in millimeters.
-TOOL_OFFSET_XY = (0.0, 0.0)
 
 # -----------------------------------------------------------------------------
 # Following parameters (all in mm unless noted)
 # -----------------------------------------------------------------------------
 HAND_Z_OFFSET_INITIAL = 500.0   # first hover height above detected hand
 HAND_Z_OFFSET_TRACK   = 200.0   # constant follow height above hand
+MIN_CAMERA_HAND_DISTANCE_MM = 250.0
 FOLLOW_TCP_SPEED      = 40.0    # conservative tracking speed, mm/s
 LIMIT_SLOW_MARGIN     = 50.0    # slow down within this distance of any limit
 SLOWDOWN_FACTOR       = 0.5
-MIN_DEPTH_M           = 0.05    # ignore depth readings below 5 cm
+MIN_DEPTH_M           = 0.25    # reject unreliable D435i near-field depth
 TARGET_DEADZONE_MM    = 10.0    # ignore smaller changes
 MIN_COMMAND_INTERVAL  = 0.25    # seconds between motion commands
 MAX_COMMAND_STEP_MM   = 30.0    # limit each asynchronous move
@@ -222,6 +221,26 @@ def camera_to_robot_coordinates(cam_point_m, tcp_pose):
     return float(robot_point[0]), float(robot_point[1]), float(robot_point[2])
 
 
+def tcp_target_for_hand(hand_base_xyz, tcp_height_mm):
+    """Target the TCP so the hand lies on the camera optical axis."""
+    desired_tcp_rotation = rpy_to_matrix(180.0, 0.0, 0.0)
+    camera_rotation_base = desired_tcp_rotation @ R_TCP_CAM
+    camera_offset_base = desired_tcp_rotation @ T_TCP_CAM
+    camera_z_base = camera_rotation_base[:, 2]
+
+    if abs(camera_z_base[2]) < 0.1:
+        return None, 0.0
+
+    camera_distance = -(tcp_height_mm + camera_offset_base[2]) / camera_z_base[2]
+    if camera_distance < MIN_CAMERA_HAND_DISTANCE_MM:
+        return None, float(camera_distance)
+
+    hand = np.asarray(hand_base_xyz, dtype=float)
+    camera_origin_base = hand - camera_distance * camera_z_base
+    tcp_origin_base = camera_origin_base - camera_offset_base
+    return tuple(float(v) for v in tcp_origin_base), float(camera_distance)
+
+
 def within_workspace(point):
     """Return whether an XYZ target is inside configured limits, without clamping."""
     x, y, z = point
@@ -326,6 +345,7 @@ def main():
 
         initial_samples = []
         initial_hover_target = None
+        initial_height_mode = None
         initial_hover_reached = False
         filtered_target = None
         last_command_time = 0.0
@@ -354,6 +374,9 @@ def main():
             pixel, landmarks = tracker.detect(rgb_image, timestamp_ms)
             goal_target = None
             status = "Show hand to camera"
+            image_center = (int(round(intrinsics.ppx)), int(round(intrinsics.ppy)))
+            cv2.drawMarker(color_image, image_center, (255, 255, 0),
+                           cv2.MARKER_CROSS, 18, 2)
 
             if pixel is not None:
                 cx, cy = pixel
@@ -361,60 +384,66 @@ def main():
                 tracker.draw(color_image, landmarks)
                 cv2.drawMarker(color_image, (cx, cy), (0, 0, 255),
                                cv2.MARKER_CROSS, 16, 2)
+                cv2.line(color_image, image_center, (cx, cy), (255, 255, 0), 1)
 
                 if depth_m > 0:
                     cam_point = deproject_to_camera_frame(intrinsics, cx, cy, depth_m)
                     hand_xyz = camera_to_robot_coordinates(cam_point, tcp_pose)
-                    hand_target = (
-                        hand_xyz[0] + TOOL_OFFSET_XY[0],
-                        hand_xyz[1] + TOOL_OFFSET_XY[1],
-                        hand_xyz[2],
+                    hand_x, hand_y, hand_z = hand_xyz
+                    hover_candidate, hover_distance = tcp_target_for_hand(
+                        hand_xyz, HAND_Z_OFFSET_INITIAL
                     )
-                    status = f"Hand base XYZ: {hand_xyz[0]:.0f}, {hand_xyz[1]:.0f}, {hand_xyz[2]:.0f} mm"
+                    follow_candidate, follow_distance = tcp_target_for_hand(
+                        hand_xyz, HAND_Z_OFFSET_TRACK
+                    )
+                    camera_distance = follow_distance
+                    pixel_error = (cx - image_center[0], cy - image_center[1])
+                    status = (f"Hand base: {hand_x:.0f}, {hand_y:.0f}, {hand_z:.0f} mm; "
+                              f"pixel error: {pixel_error[0]}, {pixel_error[1]}")
 
                     if initial_hover_target is None:
-                        hover_candidate = (
-                            hand_target[0], hand_target[1],
-                            hand_target[2] + HAND_Z_OFFSET_INITIAL,
-                        )
-                        follow_candidate = (
-                            hand_target[0], hand_target[1],
-                            hand_target[2] + HAND_Z_OFFSET_TRACK,
-                        )
-                        if (within_workspace(hover_candidate) or
-                                within_workspace(follow_candidate)):
-                            sample = np.asarray(hand_xyz, dtype=float)
+                        if hover_candidate is not None and within_workspace(hover_candidate):
+                            candidate, candidate_mode = hover_candidate, HAND_Z_OFFSET_INITIAL
+                            camera_distance = hover_distance
+                        elif follow_candidate is not None and within_workspace(follow_candidate):
+                            candidate, candidate_mode = follow_candidate, HAND_Z_OFFSET_TRACK
+                            camera_distance = follow_distance
+                        else:
+                            candidate, candidate_mode = None, None
+
+                        if candidate is not None:
+                            if initial_height_mode != candidate_mode:
+                                initial_samples.clear()
+                                initial_height_mode = candidate_mode
+                            sample = np.asarray(candidate, dtype=float)
                             if initial_samples:
                                 sample_center = np.median(np.asarray(initial_samples), axis=0)
                                 if np.linalg.norm(sample - sample_center) > INITIAL_STABILITY_MM:
                                     initial_samples.clear()
                             initial_samples.append(sample)
                             initial_samples = initial_samples[-STABLE_INITIAL_FRAMES:]
-                            status = f"Stabilizing initial hand position: {len(initial_samples)}/{STABLE_INITIAL_FRAMES}"
+                            status = (f"Stabilizing centered target: "
+                                      f"{len(initial_samples)}/{STABLE_INITIAL_FRAMES}; "
+                                      f"camera distance {camera_distance:.0f} mm")
                             if len(initial_samples) >= STABLE_INITIAL_FRAMES:
-                                stable_hand = np.median(np.asarray(initial_samples), axis=0)
-                                stable_hover = (
-                                    float(stable_hand[0] + TOOL_OFFSET_XY[0]),
-                                    float(stable_hand[1] + TOOL_OFFSET_XY[1]),
-                                    float(stable_hand[2] + HAND_Z_OFFSET_INITIAL),
+                                initial_hover_target = tuple(
+                                    float(v) for v in np.median(np.asarray(initial_samples), axis=0)
                                 )
-                                stable_follow = (
-                                    stable_hover[0], stable_hover[1],
-                                    float(stable_hand[2] + HAND_Z_OFFSET_TRACK),
-                                )
-                                if within_workspace(stable_hover):
-                                    initial_hover_target = stable_hover
-                                    print(f"[INIT] Stable hover target: {initial_hover_target} mm")
-                                elif within_workspace(stable_follow):
-                                    initial_hover_target = stable_follow
+                                if candidate_mode == HAND_Z_OFFSET_INITIAL:
+                                    print(f"[INIT] Centered 500 mm hover target: {initial_hover_target} mm")
+                                else:
                                     initial_hover_reached = True
-                                    filtered_target = stable_follow
-                                    goal_target = stable_follow
-                                    status = "500 mm hover exceeds workspace; starting at 200 mm follow height"
-                                    print(f"[INIT] Using reachable follow target: {stable_follow} mm")
+                                    filtered_target = initial_hover_target
+                                    goal_target = initial_hover_target
+                                    status = "500 mm hover unavailable; starting at centered 200 mm target"
+                                    print(f"[INIT] Using centered follow target: {initial_hover_target} mm")
                         else:
                             initial_samples.clear()
-                            status = "Hover and follow targets outside workspace; no motion"
+                            if hover_candidate is None and follow_candidate is None:
+                                status = (f"Camera too close for D435 depth: "
+                                          f"{follow_distance:.0f} mm; no motion")
+                            else:
+                                status = "Centered targets outside workspace; no motion"
                     elif not initial_hover_reached:
                         goal_target = initial_hover_target
                         if math.dist(tcp_pose[:3], initial_hover_target) <= TARGET_DEADZONE_MM:
@@ -423,14 +452,10 @@ def main():
                             goal_target = None
                             status = "Initial hover reached; following hand"
                         else:
-                            status = "Moving to initial hover"
+                            status = "Moving to centered initial hover"
                     else:
-                        raw_target = (
-                            hand_target[0],
-                            hand_target[1],
-                            hand_target[2] + HAND_Z_OFFSET_TRACK,
-                        )
-                        if within_workspace(raw_target):
+                        if follow_candidate is not None and within_workspace(follow_candidate):
+                            raw_target = follow_candidate
                             if filtered_target is None:
                                 filtered_target = raw_target
                             else:
@@ -439,9 +464,15 @@ def main():
                                     for old, new in zip(filtered_target, raw_target)
                                 )
                             goal_target = filtered_target
-                            status = "Following hand"
+                            status = (f"Following/centering hand; pixel error "
+                                      f"{pixel_error[0]}, {pixel_error[1]}; "
+                                      f"camera distance {follow_distance:.0f} mm")
                         else:
-                            status = "Hand target outside workspace; holding position"
+                            if follow_candidate is None:
+                                status = (f"Camera too close for D435 depth target: "
+                                          f"{follow_distance:.0f} mm; holding")
+                            else:
+                                status = "Centered hand target outside workspace; holding"
 
                     if goal_target is not None and within_workspace(goal_target):
                         now = time.time()
@@ -470,12 +501,15 @@ def main():
                                         last_command_time = now
                                         status += f" | command {speed:.0f} mm/s"
                                     else:
+                                        print(f"[WARN] set_position returned {result} for {command_target}")
                                         status = f"Motion command rejected ({result}); holding"
                                 else:
                                     status = "At target"
 
                     cv2.putText(color_image, f"Depth: {depth_m:.3f} m", (15, 25),
                                 cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
+                else:
+                    status = "Hand detected but no valid depth; no motion"
 
             cv2.putText(color_image, status, (15, 50),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1)

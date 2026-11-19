@@ -27,7 +27,7 @@ python 06_realsense_depth_measurement.py   # needs D435 on USB 3.0; q/ESC exits
 - Cartesian targets must pass `is_within_limits()` from `config.WORKSPACE_LIMITS` (X min 150, Z floor 60 mm). Never descend below `z_min`.
 - Camera output is meters; convert to mm before robot commands.
 - `07_vision_guided_pick_and_place.py` is **eye-in-hand**: it reads the current TCP pose and applies `R_TCP_CAM` / `T_TCP_CAM` (camera-to-TCP calibration, including X/Y/Z offset). Do not replace this with a fixed camera-to-base transform. `TOOL_OFFSET_XY` is a separate nozzle offset.
-- `08_hand_following.py` is also **eye-in-hand**: it reads the current TCP pose each frame. Its current `T_TCP_CAM` is `[50, 0, 100]` mm and `R_TCP_CAM` is a placeholder; real motion is gated by `CALIBRATION_CONFIRMED`.
+- `08_hand_following.py` is also **eye-in-hand**: it reads the current TCP pose each frame and targets the camera optical axis. Its current `T_TCP_CAM` assumes `[50, 0, -100]` mm and `R_TCP_CAM` is a placeholder; real motion is gated by `CALIBRATION_CONFIRMED`.
 - Keep `06` independent of the robot. `07` uses live square detection by default; `USE_LIVE_CAMERA=0` selects the hardcoded demo point.
 - `08` uses the MediaPipe Tasks `HandLandmarker` API only; it needs `hand_landmarker.task` via `HAND_MODEL_PATH`. Do not add a `mediapipe.solutions` dependency.
 - Continuous tracking loops are the only place `wait=False` is appropriate; throttle commands as `08` does.

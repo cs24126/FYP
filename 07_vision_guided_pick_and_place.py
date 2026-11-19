@@ -43,7 +43,7 @@ R_TCP_CAM = np.array([
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0],
 ])
-T_TCP_CAM = np.array([50.0, 0.0, 100.0])  # camera offset: +50 mm TCP-X, +100 mm TCP-Z
+T_TCP_CAM = np.array([50.0, 0.0, -100.0])  # assumes camera is 100 mm above TCP when tool points down
 
 # Optional TCP-to-suction-nozzle XY offset in millimeters.
 TOOL_OFFSET_XY = (0.0, 0.0)
