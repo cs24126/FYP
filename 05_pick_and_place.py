@@ -1,20 +1,19 @@
 """
 Example 05: Complete Pick-and-Place Application for xArm 6
 ----------------------------------------------------------
-A structured, production-grade pick-and-place routine commonly used in
-manipulation research, sorting, packaging, and vision-guided robotics FYPs.
+A structured pick-and-place routine using the UFACTORY vacuum suction
+end-effector.  Motion phases:
 
-Motion Phases:
-1. Move to Standby / Transit Pose (Joint space)
-2. Pre-open Gripper
-3. Move to Pick Approach Pose (Above target by z_clearance)
-4. Descend vertically to Pick Height
-5. Grasp Target Object
-6. Retreat vertically to Pick Approach Pose
-7. Transit to Place Approach Pose
-8. Descend vertically to Place Height
-9. Release Target Object
-10. Retreat vertically to Place Approach Pose
+1.  Move to Standby / Transit Pose (Joint space)
+2.  Ensure suction is OFF
+3.  Move to Pick Approach Pose (Above target by z_clearance)
+4.  Descend vertically to Pick Height
+5.  Activate suction (grasp target object)
+6.  Retreat vertically to Pick Approach Pose
+7.  Transit to Place Approach Pose
+8.  Descend vertically to Place Height
+9.  Deactivate suction (release target object)
+10. Retreat vertically from Place Approach Pose
 11. Return to Standby / Ready Pose
 """
 
@@ -25,19 +24,16 @@ from config import (
     DEFAULT_TCP_ACC,
     FAST_TCP_SPEED,
     JOINT_READY_POSE,
-    GRIPPER_OPEN,
-    GRIPPER_CLOSE,
-    GRIPPER_SPEED
 )
 
-def pick_and_place(arm, pick_xyz, place_xyz, grasp_pos=GRIPPER_CLOSE, z_clearance=60.0):
+
+def pick_and_place(arm, pick_xyz, place_xyz, z_clearance=60.0):
     """
-    Executes a safe pick-and-place operation between two Cartesian points.
-    
+    Executes a safe suction-based pick-and-place operation.
+
     :param arm: Connected XArmAPI handle
     :param pick_xyz: Tuple of (x, y, z) in mm for pick location
     :param place_xyz: Tuple of (x, y, z) in mm for place location
-    :param grasp_pos: Target gripper position for grasping (0 = full closed)
     :param z_clearance: Vertical approach/retreat distance in mm
     """
     pick_x, pick_y, pick_z = pick_xyz
@@ -61,13 +57,10 @@ def pick_and_place(arm, pick_xyz, place_xyz, grasp_pos=GRIPPER_CLOSE, z_clearanc
 
     print("[Safety Check] All waypoints are within safe limits.")
 
-    # 2. Move to Standby Joint Pose & Open Gripper
-    print("\n--- Phase 1: Move to Standby & Open Gripper ---")
+    # 2. Move to Standby Joint Pose & Ensure Suction is OFF
+    print("\n--- Phase 1: Move to Standby & Release Suction ---")
     arm.set_servo_angle(angle=JOINT_READY_POSE, speed=30, wait=True)
-    arm.set_gripper_enable(True)
-    arm.set_gripper_mode(0)
-    arm.set_gripper_speed(GRIPPER_SPEED)
-    arm.set_gripper_position(GRIPPER_OPEN, wait=True)
+    arm.set_vacuum_gripper(on=False, wait=True)
     time.sleep(0.5)
 
     # 3. Move to Pick Approach Pose (Hovering above object)
@@ -80,7 +73,7 @@ def pick_and_place(arm, pick_xyz, place_xyz, grasp_pos=GRIPPER_CLOSE, z_clearanc
     )
 
     # 4. Descend to Pick Height (Slow linear approach)
-    print("\n--- Phase 3: Descending to Grasp ---")
+    print("\n--- Phase 3: Descending to Pick Height ---")
     print(f"Lowering to Pick Height: Z={pick_z}")
     arm.set_position(
         x=pick_x, y=pick_y, z=pick_z,
@@ -89,9 +82,9 @@ def pick_and_place(arm, pick_xyz, place_xyz, grasp_pos=GRIPPER_CLOSE, z_clearanc
     )
     time.sleep(0.3)
 
-    # 5. Close Gripper (Grasp)
-    print(f"\n--- Phase 4: Grasping Object (Pos: {grasp_pos}) ---")
-    arm.set_gripper_position(grasp_pos, wait=True)
+    # 5. Activate Suction (Grasp)
+    print("\n--- Phase 4: Activating Suction ---")
+    arm.set_vacuum_gripper(on=True, wait=True)
     time.sleep(0.8)
 
     # 6. Lift Object (Vertical Retreat)
@@ -121,9 +114,9 @@ def pick_and_place(arm, pick_xyz, place_xyz, grasp_pos=GRIPPER_CLOSE, z_clearanc
     )
     time.sleep(0.3)
 
-    # 9. Release Object (Open Gripper)
-    print(f"\n--- Phase 8: Releasing Object (Pos: {GRIPPER_OPEN}) ---")
-    arm.set_gripper_position(GRIPPER_OPEN, wait=True)
+    # 9. Deactivate Suction (Release)
+    print("\n--- Phase 8: Deactivating Suction ---")
+    arm.set_vacuum_gripper(on=False, wait=True)
     time.sleep(0.8)
 
     # 10. Vertical Retreat from Place Position
@@ -137,13 +130,13 @@ def pick_and_place(arm, pick_xyz, place_xyz, grasp_pos=GRIPPER_CLOSE, z_clearanc
     # 11. Return to Standby Joint Pose
     print("\n--- Phase 10: Returning to Standby Pose ---")
     arm.set_servo_angle(angle=JOINT_READY_POSE, speed=30, wait=True)
-    print("\n[SUCCESS] Pick-and-Place cycle finished.")
+    print("\n[SUCCESS] Suction pick-and-place cycle finished.")
     return True
 
 
 def main():
     print("=" * 60)
-    print(" xArm 6: Example 05 - Pick and Place Pipeline")
+    print(" xArm 6: Example 05 - Suction Pick and Place Pipeline")
     print("=" * 60)
 
     arm = connect_robot()
@@ -156,15 +149,11 @@ def main():
         # Place location on the other side of table (X=350, Y=-120, Z=150)
         place_coords = (350.0, -120.0, 150.0)
 
-        # Grasp width (e.g. 200 for a small block, or 0 for complete clamping)
-        grasp_target = 150
-
         # Execute cycle
         pick_and_place(
             arm=arm,
             pick_xyz=pick_coords,
             place_xyz=place_coords,
-            grasp_pos=grasp_target,
             z_clearance=70.0
         )
 
@@ -172,6 +161,7 @@ def main():
         print("\nOperation halted by user (KeyboardInterrupt).")
     finally:
         safe_shutdown(arm)
+
 
 if __name__ == "__main__":
     main()

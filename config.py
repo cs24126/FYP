@@ -47,8 +47,6 @@ WORKSPACE_LIMITS = {
     "z_max": 650.0,   # Height ceiling
 }
 
-# Gripper Constants (UFACTORY 2-Finger Gripper)
-# 0 = Fully Closed, 850 = Fully Open
-GRIPPER_OPEN = 850
-GRIPPER_CLOSE = 0
-GRIPPER_SPEED = 4000
+# End effector: UFACTORY vacuum suction gripper
+# Controlled with arm.set_vacuum_gripper(on=True/False) and read with
+# arm.get_vacuum_gripper().

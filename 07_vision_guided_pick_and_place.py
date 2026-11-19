@@ -17,8 +17,7 @@ Architecture:
 import time
 import numpy as np
 from robot_utils import connect_robot, safe_shutdown, is_within_limits
-from config import JOINT_READY_POSE, GRIPPER_OPEN, GRIPPER_CLOSE, GRIPPER_SPEED
-from mock_xarm import MockXArmAPI
+from config import JOINT_READY_POSE
 
 # ==============================================================================
 # Camera-to-Robot Transformation (Eye-to-Hand / Fixed Camera Setup)
@@ -70,9 +69,9 @@ def execute_vision_pick(arm, target_robot_xyz, place_robot_xyz, z_clearance=60.0
         print("[ABORT] Target coordinates exceed safety boundary limits!")
         return False
 
-    # 1. Move to Standby
+    # 1. Move to Standby and ensure suction is off
     arm.set_servo_angle(angle=JOINT_READY_POSE, speed=30, wait=True)
-    arm.set_gripper_position(GRIPPER_OPEN, wait=True)
+    arm.set_vacuum_gripper(on=False, wait=True)
 
     # 2. Hover above detected object
     print(f"Hovering above object: Z={z + z_clearance:.1f} mm")
@@ -83,8 +82,8 @@ def execute_vision_pick(arm, target_robot_xyz, place_robot_xyz, z_clearance=60.0
     arm.set_position(x=x, y=y, z=z, roll=rpy[0], pitch=rpy[1], yaw=rpy[2], speed=40, wait=True)
 
     # 4. Grasp
-    print("Closing gripper...")
-    arm.set_gripper_position(GRIPPER_CLOSE, wait=True)
+    print("Activating suction...")
+    arm.set_vacuum_gripper(on=True, wait=True)
     time.sleep(0.5)
 
     # 5. Lift
@@ -97,8 +96,8 @@ def execute_vision_pick(arm, target_robot_xyz, place_robot_xyz, z_clearance=60.0
     arm.set_position(x=px, y=py, z=pz, roll=rpy[0], pitch=rpy[1], yaw=rpy[2], speed=50, wait=True)
 
     # 7. Release
-    print("Releasing object...")
-    arm.set_gripper_position(GRIPPER_OPEN, wait=True)
+    print("Deactivating suction...")
+    arm.set_vacuum_gripper(on=False, wait=True)
     time.sleep(0.5)
 
     # 8. Retreat and Return Home
