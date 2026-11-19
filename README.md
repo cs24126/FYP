@@ -205,6 +205,7 @@ Use the same camera-to-robot calibration values as in `07`; the placeholders wil
 | Script runs but robot does not move | Check the console for `SIMULATOR/MOCK mode`; the hardware connection probably failed |
 | RealSense not detected | Use a USB 3.0 port and test the camera in Intel RealSense Viewer |
 | MediaPipe import error | Run `pip install -r requirements.txt` |
+| `module 'mediapipe' has no attribute 'solutions'` | `08` tries all known MediaPipe import paths; if it persists, check for a local `mediapipe` file/folder shadowing the package |
 | Depth reads zero | Avoid reflective/dark surfaces and keep the hand within 0.3–2.0 m |
 | Safety abort in `03_cartesian_control.py` | Its target `(35, 0, 25)` is outside the configured limits; update the coordinates before running |
 

@@ -20,7 +20,28 @@ import time
 import math
 import cv2
 import numpy as np
-import mediapipe as mp
+
+# MediaPipe's public "solutions" attribute is missing in some installations.
+# Import the submodules directly so the script works on more versions.
+try:
+    from mediapipe.python.solutions import hands as mp_hands
+    from mediapipe.python.solutions import drawing_utils as mp_drawing
+    MEDIAPIPE_ERROR = None
+except ImportError as exc:
+    try:
+        from mediapipe.solutions import hands as mp_hands
+        from mediapipe.solutions import drawing_utils as mp_drawing
+        MEDIAPIPE_ERROR = None
+    except ImportError:
+        try:
+            import mediapipe as mp
+            mp_hands = mp.solutions.hands
+            mp_drawing = mp.solutions.drawing_utils
+            MEDIAPIPE_ERROR = None
+        except (ImportError, AttributeError) as inner_exc:
+            mp_hands = None
+            mp_drawing = None
+            MEDIAPIPE_ERROR = inner_exc
 
 from robot_utils import connect_robot, safe_shutdown, is_within_limits
 from config import WORKSPACE_LIMITS, JOINT_READY_POSE, DEFAULT_TCP_SPEED
@@ -104,7 +125,7 @@ def deproject_to_camera_frame(intrinsics, u, v, depth_m):
 
 def find_hand_pixel(frame_width, frame_height, hand_landmarks):
     """Return the pixel coordinates of the palm center (middle finger MCP)."""
-    lm = hand_landmarks.landmark[mp.solutions.hands.HandLandmark.MIDDLE_FINGER_MCP]
+    lm = hand_landmarks.landmark[mp_hands.HandLandmark.MIDDLE_FINGER_MCP]
     cx = int(lm.x * frame_width)
     cy = int(lm.y * frame_height)
     return cx, cy
@@ -117,6 +138,13 @@ def main():
 
     if rs is None:
         print("\n[ERROR] pyrealsense2 is not installed. Run: pip install pyrealsense2")
+        return
+
+    if mp_hands is None:
+        print(f"\n[ERROR] MediaPipe Hands could not be imported: {MEDIAPIPE_ERROR}")
+        print("Make sure no local file/folder named 'mediapipe' shadows the package.")
+        print("Check the install with:")
+        print("  python -c \"import mediapipe as m; print(m.__version__, m.__file__)\"")
         return
 
     # -------------------------------------------------------------------------
@@ -138,14 +166,12 @@ def main():
     # -------------------------------------------------------------------------
     # Initialize MediaPipe Hands
     # -------------------------------------------------------------------------
-    mp_hands = mp.solutions.hands
     hands = mp_hands.Hands(
         static_image_mode=False,
         max_num_hands=1,
         min_detection_confidence=0.5,
         min_tracking_confidence=0.5,
     )
-    mp_drawing = mp.solutions.drawing_utils
 
     # -------------------------------------------------------------------------
     # Connect to robot (real or mock)
