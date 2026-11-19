@@ -1,6 +1,6 @@
 # xArm 6 + Intel RealSense D435 — Robotics & Vision FYP
 
-A collection of runnable Python tutorials for the **UFACTORY xArm 6** manipulator and the **Intel RealSense D435** depth camera. The examples cover joint and Cartesian motion, vacuum suction control, pick-and-place, depth measurement, eye-to-hand calibration, vision-guided grasping, and real-time hand following.
+A collection of runnable Python tutorials for the **UFACTORY xArm 6** manipulator and the **Intel RealSense D435** depth camera. The examples cover joint and Cartesian motion, vacuum suction control, pick-and-place, depth measurement, eye-in-hand calibration, vision-guided grasping, and real-time hand following.
 
 All scripts fall back to a built-in mock simulator when the robot is unreachable, so most demos can be tested offline.
 
@@ -152,19 +152,20 @@ python 06_realsense_depth_measurement.py
 
 Press `q` or `ESC` to exit. The script requires a USB 3.0 connection.
 
-## Eye-to-Hand Calibration
+## Eye-in-Hand Calibration
 
-`07_vision_guided_pick_and_place.py` converts camera coordinates into robot base coordinates:
+`07_vision_guided_pick_and_place.py` uses an **eye-in-hand** camera mounted on the robot/gripper. It reads the current TCP pose from `arm.get_position()` and applies:
 
 ```text
-P_robot = R_CAM_TO_BASE * P_camera + T_CAM_TO_BASE
+P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
+P_base = R_base_tcp * P_tcp + T_base_tcp
 ```
 
-The values of `R_CAM_TO_BASE` and `T_CAM_TO_BASE` in the script are **placeholders**, not measured calibration data. Replace them with your own measured transform before running on real hardware.
+`R_TCP_CAM` and `T_TCP_CAM` describe the camera pose relative to the TCP and are **placeholders**, not measured calibration data. `T_TCP_CAM` includes the camera's X/Y/Z offset from the gripper. Replace both with your measured hand-eye calibration before running on real hardware.
+
+`TOOL_OFFSET_XY` separately compensates for a suction nozzle that is offset from the TCP.
 
 By default, `07` streams the D435, detects a square, and shows combined RGB + depth feedback. It waits for a stable detection before moving. Set `USE_LIVE_CAMERA=0` (or `USE_LIVE_CAMERA = False` in the script) to use the hardcoded demo point instead.
-
-`TOOL_OFFSET_XY` compensates for a suction nozzle that is offset from the TCP. This is **not** an eye-in-hand transform: if the camera is mounted on the robot arm, replace the fixed camera-to-base mapping with a hand-eye transform based on the current TCP pose.
 
 ## Hand Following
 
@@ -198,7 +199,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-If the legacy `solutions` API is available, no model file is needed. Use the same camera-to-robot calibration values as in `07`; the placeholders will produce inaccurate tracking.
+If the legacy `solutions` API is available, no model file is needed. `08` uses its own fixed-camera `R_CAM_TO_BASE` / `T_CAM_TO_BASE` placeholders; replace those with measured values for accurate tracking.
 
 ## Safety
 

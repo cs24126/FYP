@@ -11,7 +11,7 @@ Live pipeline:
   [Deprojection] -> camera 3D point (Xc, Yc, Zc)
         |
         v
-  [Coordinate Transformation] -> robot base (Xb, Yb, Zb)
+  [Eye-in-hand transform] -> current TCP pose -> robot base (Xb, Yb, Zb)
         |
         v
   [xArm 6] -> approach, suction grasp, lift, place, return
@@ -29,22 +29,24 @@ from robot_utils import connect_robot, safe_shutdown, is_within_limits
 from config import JOINT_READY_POSE
 
 # ==============================================================================
-# Camera-to-Robot Transformation (Eye-to-Hand / Fixed Camera Setup)
+# Eye-in-Hand Calibration (camera mounted on the robot/gripper)
 # ==============================================================================
-# Replace these with your measured calibration values.
-#   P_robot = R_cam_to_robot * P_cam + T_cam_to_robot
-R_CAM_TO_BASE = np.array([
-    [ 1.0,  0.0,  0.0],  # Camera X aligns with Robot X
-    [ 0.0, -1.0,  0.0],  # Camera Y points downward -> Robot -Y
-    [ 0.0,  0.0, -1.0]   # Camera Z points forward -> Robot -Z
+# The camera point is transformed into the TCP frame, then into the base frame
+# using the current TCP pose read from arm.get_position():
+#   P_tcp  = R_TCP_CAM @ P_cam + T_TCP_CAM
+#   P_base = R_base_tcp @ P_tcp + T_base_tcp
+#
+# R_TCP_CAM / T_TCP_CAM are PLACEHOLDERS. Replace them with your measured
+# hand-eye calibration. T_TCP_CAM is the camera optical center in the TCP
+# frame, in millimeters, including its X/Y offset from the gripper.
+R_TCP_CAM = np.array([
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
 ])
-
-# Offset from robot base origin to camera optical center, in millimeters.
-T_CAM_TO_BASE = np.array([300.0, 0.0, 600.0])
+T_TCP_CAM = np.array([0.0, 0.0, 0.0])
 
 # Optional TCP-to-suction-nozzle XY offset in millimeters.
-# Set this if the suction cup is not centered on the robot TCP.  This applies
-# only to a fixed camera; it is not an eye-in-hand calibration.
 TOOL_OFFSET_XY = (0.0, 0.0)
 
 # Live camera detection settings
@@ -54,12 +56,43 @@ STABLE_FRAMES = 5
 HARDCODED_CAM_POINT = (0.045, -0.010, 0.485)  # meters, used when USE_LIVE_CAMERA is False
 
 
-def camera_to_robot_coordinates(cam_point_m):
+def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
+    """Convert xArm roll/pitch/yaw in degrees to a rotation matrix."""
+    roll = np.radians(roll_deg)
+    pitch = np.radians(pitch_deg)
+    yaw = np.radians(yaw_deg)
+
+    rx = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, np.cos(roll), -np.sin(roll)],
+        [0.0, np.sin(roll), np.cos(roll)],
+    ])
+    ry = np.array([
+        [np.cos(pitch), 0.0, np.sin(pitch)],
+        [0.0, 1.0, 0.0],
+        [-np.sin(pitch), 0.0, np.cos(pitch)],
+    ])
+    rz = np.array([
+        [np.cos(yaw), -np.sin(yaw), 0.0],
+        [np.sin(yaw), np.cos(yaw), 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    return rz @ ry @ rx
+
+
+def camera_to_robot_coordinates(cam_point_m, tcp_pose):
     """
-    Transforms 3D point from Camera Frame (meters) to Robot Base Frame (millimeters).
+    Transform a camera-frame point (meters) into the robot base frame (mm)
+    using the current TCP pose for an eye-in-hand camera.
     """
     cam_point_mm = np.array(cam_point_m) * 1000.0
-    robot_point = R_CAM_TO_BASE @ cam_point_mm + T_CAM_TO_BASE
+    tcp_point_mm = R_TCP_CAM @ cam_point_mm + T_TCP_CAM
+
+    x, y, z, roll, pitch, yaw = tcp_pose
+    base_rotation = rpy_to_matrix(roll, pitch, yaw)
+    base_translation = np.array([x, y, z])
+
+    robot_point = base_rotation @ tcp_point_mm + base_translation
     return float(robot_point[0]), float(robot_point[1]), float(robot_point[2])
 
 
@@ -257,8 +290,19 @@ def main():
         print(f"\n[VISION] Object Camera XYZ: "
               f"{[round(c, 3) for c in detected_cam_point]} m")
 
-        # 3. Transform Camera coordinates to Robot Base coordinates
-        robot_x, robot_y, robot_z = camera_to_robot_coordinates(detected_cam_point)
+        # 3. Read the current TCP pose and apply the eye-in-hand transform
+        code, tcp_pose = arm.get_position()
+        if code != 0:
+            print(f"[ERROR] Could not read TCP pose (code={code}). Aborting.")
+            return
+
+        print(f"[VISION] Current TCP pose: "
+              f"[{tcp_pose[0]:.1f}, {tcp_pose[1]:.1f}, {tcp_pose[2]:.1f}, "
+              f"{tcp_pose[3]:.1f}, {tcp_pose[4]:.1f}, {tcp_pose[5]:.1f}]")
+
+        robot_x, robot_y, robot_z = camera_to_robot_coordinates(
+            detected_cam_point, tcp_pose
+        )
 
         # Enforce minimum table clearance
         robot_z = max(robot_z, 120.0)

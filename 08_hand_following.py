@@ -12,7 +12,7 @@ MediaPipe backends:
   HAND_MODEL_PATH or place the file in the repo root.
 
 Assumptions:
-- Fixed eye-to-hand camera (same setup as 07).
+- Fixed camera looking at the workspace (eye-to-hand, unlike 07).
 - TCP points straight down: roll=180, pitch=0, yaw=0.
 - "50 cm above initial position" is interpreted as an initial hover pose
   500 mm above the first detected hand.  Change HAND_Z_OFFSET_INITIAL if you
