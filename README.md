@@ -202,7 +202,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-`08` computes an absolute TCP target that places the hand on the camera optical axis while keeping the TCP at the requested height. The preview marks the image principal point and hand pixel so centering error is visible. Confirm the calibration and set `CALIBRATION_CONFIRMED = True` before enabling real-arm motion. Mock runs are allowed without that confirmation.
+`08` uses the hand's deprojected camera-frame X/Y error to make small, rate-limited TCP corrections toward the D435i principal point, while controlling TCP height from the transformed hand position. The preview marks the principal point, detected hand pixel, and correction direction. Confirm the calibration and set `CALIBRATION_CONFIRMED = True` before enabling real-arm motion. Mock runs are allowed without that confirmation.
 
 ## Safety
 
