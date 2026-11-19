@@ -36,15 +36,14 @@ from config import JOINT_READY_POSE
 #   P_tcp  = R_TCP_CAM @ P_cam + T_TCP_CAM
 #   P_base = R_base_tcp @ P_tcp + T_base_tcp
 #
-# R_TCP_CAM / T_TCP_CAM are PLACEHOLDERS. Replace them with your measured
-# hand-eye calibration. T_TCP_CAM is the camera optical center in the TCP
-# frame, in millimeters, including its X/Y offset from the gripper.
+# R_TCP_CAM is still a placeholder and must match the camera mounting
+# orientation. T_TCP_CAM is the optical center in TCP coordinates, in mm.
 R_TCP_CAM = np.array([
     [1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0],
 ])
-T_TCP_CAM = np.array([0.0, 0.0, 0.0])
+T_TCP_CAM = np.array([50.0, 0.0, 100.0])  # camera offset: +50 mm TCP-X, +100 mm TCP-Z
 
 # Optional TCP-to-suction-nozzle XY offset in millimeters.
 TOOL_OFFSET_XY = (0.0, 0.0)
@@ -215,10 +214,17 @@ def execute_vision_pick(arm, target_robot_xyz, place_robot_xyz, z_clearance=60.0
 
     print(f"\n[EXECUTION] Vision Target (Robot Base): X={x:.1f} mm, Y={y:.1f} mm, Z={z:.1f} mm")
 
-    # Safety check
-    if not is_within_limits(x, y, z):
-        print("[ABORT] Target coordinates exceed safety boundary limits!")
-        return False
+    # Validate every Cartesian waypoint before moving.
+    waypoints = [
+        ("Pick approach", x, y, z + z_clearance),
+        ("Pick target", x, y, z),
+        ("Place approach", px, py, pz + z_clearance),
+        ("Place target", px, py, pz),
+    ]
+    for name, wx, wy, wz in waypoints:
+        if not is_within_limits(wx, wy, wz):
+            print(f"[ABORT] {name} waypoint is outside workspace limits.")
+            return False
 
     # 1. Move to Standby and ensure suction is off
     arm.set_servo_angle(angle=JOINT_READY_POSE, speed=30, wait=True)

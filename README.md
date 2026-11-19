@@ -161,7 +161,9 @@ P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
 P_base = R_base_tcp * P_tcp + T_base_tcp
 ```
 
-`R_TCP_CAM` and `T_TCP_CAM` describe the camera pose relative to the TCP and are **placeholders**, not measured calibration data. `T_TCP_CAM` includes the camera's X/Y/Z offset from the gripper. Replace both with your measured hand-eye calibration before running on real hardware.
+`R_TCP_CAM` and `T_TCP_CAM` describe the camera pose relative to the TCP. `07` currently sets `T_TCP_CAM` to `[50, 0, 100]` mm based on the stated X/Z offsets; these signs are assumed positive in TCP axes and must be verified against the physical mount. `R_TCP_CAM` is still a placeholder and must match the camera's actual orientation before running on hardware.
+
+The RealSense D435i field of view is handled by the camera intrinsics: `06` aligns depth to color and uses `rs2_deproject_pixel_to_point()` to convert the detected pixel and measured depth into camera-frame XYZ. Do not add a separate FOV scaling factor.
 
 `TOOL_OFFSET_XY` separately compensates for a suction nozzle that is offset from the TCP.
 
