@@ -346,8 +346,16 @@ def main():
                     status = f"Hand base XYZ: {hand_xyz[0]:.0f}, {hand_xyz[1]:.0f}, {hand_xyz[2]:.0f} mm"
 
                     if initial_hover_target is None:
-                        if within_workspace((hand_target[0], hand_target[1],
-                                             hand_target[2] + HAND_Z_OFFSET_INITIAL)):
+                        hover_candidate = (
+                            hand_target[0], hand_target[1],
+                            hand_target[2] + HAND_Z_OFFSET_INITIAL,
+                        )
+                        follow_candidate = (
+                            hand_target[0], hand_target[1],
+                            hand_target[2] + HAND_Z_OFFSET_TRACK,
+                        )
+                        if (within_workspace(hover_candidate) or
+                                within_workspace(follow_candidate)):
                             sample = np.asarray(hand_xyz, dtype=float)
                             if initial_samples:
                                 sample_center = np.median(np.asarray(initial_samples), axis=0)
@@ -358,15 +366,28 @@ def main():
                             status = f"Stabilizing initial hand position: {len(initial_samples)}/{STABLE_INITIAL_FRAMES}"
                             if len(initial_samples) >= STABLE_INITIAL_FRAMES:
                                 stable_hand = np.median(np.asarray(initial_samples), axis=0)
-                                initial_hover_target = (
+                                stable_hover = (
                                     float(stable_hand[0] + TOOL_OFFSET_XY[0]),
                                     float(stable_hand[1] + TOOL_OFFSET_XY[1]),
                                     float(stable_hand[2] + HAND_Z_OFFSET_INITIAL),
                                 )
-                                print(f"[INIT] Stable hover target: {initial_hover_target} mm")
+                                stable_follow = (
+                                    stable_hover[0], stable_hover[1],
+                                    float(stable_hand[2] + HAND_Z_OFFSET_TRACK),
+                                )
+                                if within_workspace(stable_hover):
+                                    initial_hover_target = stable_hover
+                                    print(f"[INIT] Stable hover target: {initial_hover_target} mm")
+                                elif within_workspace(stable_follow):
+                                    initial_hover_target = stable_follow
+                                    initial_hover_reached = True
+                                    filtered_target = stable_follow
+                                    goal_target = stable_follow
+                                    status = "500 mm hover exceeds workspace; starting at 200 mm follow height"
+                                    print(f"[INIT] Using reachable follow target: {stable_follow} mm")
                         else:
                             initial_samples.clear()
-                            status = "Initial hover target outside workspace; no motion"
+                            status = "Hover and follow targets outside workspace; no motion"
                     elif not initial_hover_reached:
                         goal_target = initial_hover_target
                         if math.dist(tcp_pose[:3], initial_hover_target) <= TARGET_DEADZONE_MM:

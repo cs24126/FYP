@@ -183,6 +183,7 @@ By default, `07` streams the D435, detects a square, and shows combined RGB + de
 Behavior:
 
 - Initial hover: **500 mm above the first detected hand**
+- If that hover is outside the workspace, starts at the valid **200 mm follow height** instead
 - Tracking height: **200 mm above the hand**
 - Speed is halved when the target is within **50 mm** of any workspace limit
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
@@ -218,6 +219,7 @@ python 08_hand_following.py
 | :--- | :--- |
 | Robot not found | `ping 192.168.1.185`, confirm the PC is on `192.168.1.0/24`, check `XARM_IP` |
 | Script runs but robot does not move | Check the console for `SIMULATOR/MOCK mode`; the hardware connection probably failed |
+| `08` detects a hand but does not command motion | Check the overlay status; real motion also requires verified calibration and `CALIBRATION_CONFIRMED = True` |
 | RealSense not detected | Use a USB 3.0 port and test the camera in Intel RealSense Viewer |
 | MediaPipe import error | Run `pip install -r requirements.txt` |
 | `module 'mediapipe' has no attribute 'solutions'` | Not used by `08`; it uses `mediapipe.tasks`. Download `hand_landmarker.task` and set `HAND_MODEL_PATH` |
