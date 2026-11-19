@@ -5,19 +5,18 @@ Tracks a hand in 3D using MediaPipe + RealSense depth, transforms the hand
 position into robot base coordinates, and moves the TCP so it stays a fixed
 height above the hand.  Speed is reduced near the workspace boundaries.
 
-MediaPipe backends:
-- Legacy Solutions API, when available.
-- New Tasks API (HandLandmarker), when the legacy API is missing.
-  The Tasks backend needs a hand_landmarker.task model file.  Set
-  HAND_MODEL_PATH or place the file in the repo root.
+MediaPipe backend:
+- Tasks HandLandmarker API (mediapipe.tasks).  This backend needs a
+  hand_landmarker.task model file.  Set HAND_MODEL_PATH or place the file
+  in the repo root.
 
 Assumptions:
-- Fixed camera looking at the workspace (eye-to-hand, unlike 07).
+- Eye-in-hand camera mounted on the robot/gripper (same setup as 07).
 - TCP points straight down: roll=180, pitch=0, yaw=0.
 - "50 cm above initial position" is interpreted as an initial hover pose
   500 mm above the first detected hand.  Change HAND_Z_OFFSET_INITIAL if you
   meant the robot's own start pose instead.
-- R_CAM_TO_BASE / T_CAM_TO_BASE are placeholders; replace them with measured
+- R_TCP_CAM / T_TCP_CAM are placeholders; replace them with measured
   calibration before running on hardware.
 """
 
@@ -37,14 +36,16 @@ except ImportError:
     rs = None
 
 # -----------------------------------------------------------------------------
-# Camera-to-robot calibration (PLACEHOLDERS - replace with measured values)
+# Eye-in-hand calibration (PLACEHOLDERS - replace with measured values)
 # -----------------------------------------------------------------------------
-R_CAM_TO_BASE = np.array([
-    [ 1.0,  0.0,  0.0],
-    [ 0.0, -1.0,  0.0],
-    [ 0.0,  0.0, -1.0],
+# Camera pose relative to the robot TCP.  T_TCP_CAM includes the camera's
+# X/Y/Z offset from the gripper, in millimeters.
+R_TCP_CAM = np.array([
+    [1.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0],
+    [0.0, 0.0, 1.0],
 ])
-T_CAM_TO_BASE = np.array([300.0, 0.0, 600.0])  # mm
+T_TCP_CAM = np.array([0.0, 0.0, 0.0])
 
 # Optional TCP-to-suction-nozzle XY offset in millimeters.
 TOOL_OFFSET_XY = (0.0, 0.0)
@@ -72,39 +73,6 @@ HAND_CONNECTIONS = [
     (13, 17), (17, 18), (18, 19), (19, 20),
     (0, 17),
 ]
-
-
-class LegacyHandTracker:
-    """MediaPipe Hands using the legacy mp.solutions API."""
-
-    def __init__(self, mp_hands, mp_drawing):
-        self.mp_hands = mp_hands
-        self.mp_drawing = mp_drawing
-        self.hands = mp_hands.Hands(
-            static_image_mode=False,
-            max_num_hands=1,
-            min_detection_confidence=0.5,
-            min_tracking_confidence=0.5,
-        )
-
-    def detect(self, rgb_image, timestamp_ms):
-        results = self.hands.process(rgb_image)
-        if not results.multi_hand_landmarks:
-            return None, None
-
-        landmarks = results.multi_hand_landmarks[0]
-        lm = landmarks.landmark[self.mp_hands.HandLandmark.MIDDLE_FINGER_MCP]
-        h, w = rgb_image.shape[:2]
-        return (int(lm.x * w), int(lm.y * h)), landmarks
-
-    def draw(self, image, landmarks):
-        if landmarks is not None:
-            self.mp_drawing.draw_landmarks(
-                image, landmarks, self.mp_hands.HAND_CONNECTIONS
-            )
-
-    def close(self):
-        self.hands.close()
 
 
 class TasksHandTracker:
@@ -168,41 +136,52 @@ class TasksHandTracker:
 
 
 def create_hand_tracker():
-    """Create the first available MediaPipe hand tracker."""
-    try:
-        from mediapipe.python.solutions import hands as mp_hands
-        from mediapipe.python.solutions import drawing_utils as mp_drawing
-        return LegacyHandTracker(mp_hands, mp_drawing)
-    except ImportError:
-        pass
-
-    try:
-        from mediapipe.solutions import hands as mp_hands
-        from mediapipe.solutions import drawing_utils as mp_drawing
-        return LegacyHandTracker(mp_hands, mp_drawing)
-    except ImportError:
-        pass
-
-    try:
-        import mediapipe as mp
-        return LegacyHandTracker(mp.solutions.hands, mp.solutions.drawing_utils)
-    except (ImportError, AttributeError):
-        pass
-
+    """Create the MediaPipe Tasks hand tracker."""
     try:
         return TasksHandTracker()
     except Exception as exc:
         raise RuntimeError(
-            "MediaPipe hand tracking is unavailable. The legacy 'solutions' "
-            "API was not found and the Tasks backend could not start: "
-            f"{exc}"
+            f"MediaPipe Tasks hand tracking could not start: {exc}"
         ) from exc
 
 
-def camera_to_robot_coordinates(cam_point_m):
-    """Transform a 3D point from the camera frame (meters) to robot base (mm)."""
+def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
+    """Convert xArm roll/pitch/yaw in degrees to a rotation matrix."""
+    roll = np.radians(roll_deg)
+    pitch = np.radians(pitch_deg)
+    yaw = np.radians(yaw_deg)
+
+    rx = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, np.cos(roll), -np.sin(roll)],
+        [0.0, np.sin(roll), np.cos(roll)],
+    ])
+    ry = np.array([
+        [np.cos(pitch), 0.0, np.sin(pitch)],
+        [0.0, 1.0, 0.0],
+        [-np.sin(pitch), 0.0, np.cos(pitch)],
+    ])
+    rz = np.array([
+        [np.cos(yaw), -np.sin(yaw), 0.0],
+        [np.sin(yaw), np.cos(yaw), 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    return rz @ ry @ rx
+
+
+def camera_to_robot_coordinates(cam_point_m, tcp_pose):
+    """
+    Transform a camera-frame point (meters) into the robot base frame (mm)
+    using the current TCP pose for an eye-in-hand camera.
+    """
     cam_point_mm = np.array(cam_point_m) * 1000.0
-    robot_point = R_CAM_TO_BASE @ cam_point_mm + T_CAM_TO_BASE
+    tcp_point_mm = R_TCP_CAM @ cam_point_mm + T_TCP_CAM
+
+    x, y, z, roll, pitch, yaw = tcp_pose
+    base_rotation = rpy_to_matrix(roll, pitch, yaw)
+    base_translation = np.array([x, y, z])
+
+    robot_point = base_rotation @ tcp_point_mm + base_translation
     return float(robot_point[0]), float(robot_point[1]), float(robot_point[2])
 
 
@@ -310,24 +289,43 @@ def main():
             color_image = np.asanyarray(color_frame.get_data())
             rgb_image = cv2.cvtColor(color_image, cv2.COLOR_BGR2RGB)
             timestamp_ms = int(time.time() * 1000)
+
+            # Eye-in-hand: the camera moves with the TCP, so use the current pose.
+            code, tcp_pose = arm.get_position()
+            if code != 0:
+                print(f"[WARN] Could not read TCP pose (code={code}); skipping frame.")
+                continue
+
             pixel, landmarks = tracker.detect(rgb_image, timestamp_ms)
 
             if pixel is not None:
                 cx, cy = pixel
                 depth_m = robust_depth_at(depth_frame, cx, cy, width, height)
 
+                tracker.draw(color_image, landmarks)
+                cv2.drawMarker(color_image, (cx, cy), (0, 0, 255),
+                               cv2.MARKER_CROSS, 16, 2)
+
                 if depth_m > 0:
                     cam_x, cam_y, cam_z = deproject_to_camera_frame(
                         intrinsics, cx, cy, depth_m
                     )
                     hand_x, hand_y, hand_z = camera_to_robot_coordinates(
-                        (cam_x, cam_y, cam_z)
+                        (cam_x, cam_y, cam_z), tcp_pose
                     )
+
+                    info = (f"Hand robot: ({hand_x:.0f}, {hand_y:.0f}, {hand_z:.0f}) mm"
+                            f" | depth={depth_m:.3f} m")
+                    cv2.putText(color_image, info, (15, 25),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
                     if not initial_hover_set:
                         # Initial pose: 500 mm above the first detected hand.
+                        target_x = hand_x + TOOL_OFFSET_XY[0]
+                        target_y = hand_y + TOOL_OFFSET_XY[1]
+                        target_z = hand_z + HAND_Z_OFFSET_INITIAL
                         target_x, target_y, target_z = clamp_to_workspace(
-                            hand_x, hand_y, hand_z + HAND_Z_OFFSET_INITIAL
+                            target_x, target_y, target_z
                         )
                         if not is_within_limits(target_x, target_y, target_z):
                             print("[ABORT] Initial hover target is outside workspace limits!")
@@ -347,13 +345,12 @@ def main():
                         last_command_time = time.time()
                     else:
                         # Follow mode: stay 200 mm above the hand.
+                        target_x = hand_x + TOOL_OFFSET_XY[0]
+                        target_y = hand_y + TOOL_OFFSET_XY[1]
+                        target_z = hand_z + HAND_Z_OFFSET_TRACK
                         target_x, target_y, target_z = clamp_to_workspace(
-                            hand_x, hand_y, hand_z + HAND_Z_OFFSET_TRACK
+                            target_x, target_y, target_z
                         )
-
-                        # Compensate for a suction nozzle offset from the TCP.
-                        target_x += TOOL_OFFSET_XY[0]
-                        target_y += TOOL_OFFSET_XY[1]
 
                         speed = speed_for_target(target_x, target_y, target_z)
 
@@ -373,15 +370,6 @@ def main():
                             )
                             current_target = (target_x, target_y, target_z)
                             last_command_time = now
-
-                # Visualization
-                tracker.draw(color_image, landmarks)
-                cv2.drawMarker(color_image, (cx, cy), (0, 0, 255),
-                               cv2.MARKER_CROSS, 16, 2)
-                info = (f"Hand robot: ({hand_x:.0f}, {hand_y:.0f}, {hand_z:.0f}) mm"
-                        f" | depth={depth_m:.3f} m")
-                cv2.putText(color_image, info, (15, 25),
-                            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 0), 2)
 
             cv2.imshow(window_name, color_image)
             key = cv2.waitKey(1) & 0xFF

@@ -13,7 +13,7 @@ All scripts fall back to a built-in mock simulator when the robot is unreachable
 - Camera-to-robot coordinate transformation
 - Live square detection with RGB + depth feedback in `07`
 - Vision-guided suction pick-and-place
-- Real-time hand following with MediaPipe (legacy or Tasks backend)
+- Real-time hand following with the MediaPipe Tasks `HandLandmarker`
 - Workspace safety limits and automatic mock fallback
 
 ## Repository Structure
@@ -31,7 +31,7 @@ All scripts fall back to a built-in mock simulator when the robot is unreachable
 | `05_pick_and_place.py` | Suction-based pick-and-place pipeline |
 | `06_realsense_depth_measurement.py` | RealSense + OpenCV square detection and depth measurement |
 | `07_vision_guided_pick_and_place.py` | Live square detection, camera feedback, and autonomous suction pick-and-place |
-| `08_hand_following.py` | Real-time hand tracking and constant-height following (legacy or Tasks MediaPipe backend) |
+| `08_hand_following.py` | Real-time hand tracking and constant-height following (MediaPipe Tasks backend) |
 
 ## Requirements
 
@@ -154,7 +154,7 @@ Press `q` or `ESC` to exit. The script requires a USB 3.0 connection.
 
 ## Eye-in-Hand Calibration
 
-`07_vision_guided_pick_and_place.py` uses an **eye-in-hand** camera mounted on the robot/gripper. It reads the current TCP pose from `arm.get_position()` and applies:
+Both `07_vision_guided_pick_and_place.py` and `08_hand_following.py` use an **eye-in-hand** camera mounted on the robot/gripper. They read the current TCP pose from `arm.get_position()` and apply:
 
 ```text
 P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
@@ -171,12 +171,11 @@ By default, `07` streams the D435, detects a square, and shows combined RGB + de
 
 `08_hand_following.py` combines MediaPipe hand tracking with RealSense depth:
 
-- Uses the legacy MediaPipe Solutions API when available
-- Falls back to the newer MediaPipe Tasks `HandLandmarker` API when `solutions` is missing
+- Uses the MediaPipe Tasks `HandLandmarker` API
 - Detects the palm center in the color image
 - Reads the median depth around the palm
 - Deprojects the pixel to a 3D camera point
-- Transforms the point to robot base coordinates
+- Transforms the point to robot base coordinates using the current TCP pose
 - Moves the TCP to stay a fixed height above the hand
 
 Behavior:
@@ -199,7 +198,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-If the legacy `solutions` API is available, no model file is needed. `08` uses its own fixed-camera `R_CAM_TO_BASE` / `T_CAM_TO_BASE` placeholders; replace those with measured values for accurate tracking.
+`08` uses its own `R_TCP_CAM` / `T_TCP_CAM` placeholders; replace those with measured values for accurate tracking.
 
 ## Safety
 
@@ -218,7 +217,7 @@ If the legacy `solutions` API is available, no model file is needed. `08` uses i
 | Script runs but robot does not move | Check the console for `SIMULATOR/MOCK mode`; the hardware connection probably failed |
 | RealSense not detected | Use a USB 3.0 port and test the camera in Intel RealSense Viewer |
 | MediaPipe import error | Run `pip install -r requirements.txt` |
-| `module 'mediapipe' has no attribute 'solutions'` | `08` falls back to the Tasks API; download `hand_landmarker.task` and set `HAND_MODEL_PATH` |
+| `module 'mediapipe' has no attribute 'solutions'` | Not used by `08`; it uses `mediapipe.tasks`. Download `hand_landmarker.task` and set `HAND_MODEL_PATH` |
 | `07` never detects a square | Improve lighting, place the object 0.3–2.0 m away, and check that its area/aspect ratio falls inside the detector limits |
 | Depth reads zero | Avoid reflective/dark surfaces and keep the hand within 0.3–2.0 m |
 | Safety abort in `03_cartesian_control.py` | Its target `(35, 0, 25)` is outside the configured limits; update the coordinates before running |
