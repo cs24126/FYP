@@ -14,7 +14,7 @@ IS_RADIAN = False
 
 # Set to True to force the mock simulator without attempting hardware connection
 # When False, the scripts will try connecting to ROBOT_IP first, and fall back to Mock if unreachable.
-USE_MOCK = False
+USE_MOCK = True
 
 # Motion Speeds & Accelerations (Safe lab defaults for FYP experiments)
 DEFAULT_JOINT_SPEED = 25.0       # deg/s

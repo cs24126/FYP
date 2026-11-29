@@ -16,10 +16,8 @@ Assumptions:
 - "50 cm above initial position" is interpreted as an initial hover pose
   500 mm above the first detected hand.  Change HAND_Z_OFFSET_INITIAL if you
   meant the robot's own start pose instead.
-- T_TCP_CAM assumes the camera is +50 mm TCP-X and 100 mm above the TCP
-  (TCP-Z = -100 mm when the tool points down); verify the signs physically.
-- R_TCP_CAM is a placeholder; confirm the camera-to-TCP orientation before
-  enabling real-arm motion with CALIBRATION_CONFIRMED.
+- Real operation requires a confirmed camera-to-TCP transform from
+  camera_calibration.json; module defaults are mock-only.
 """
 
 import os
@@ -30,7 +28,7 @@ import numpy as np
 
 from robot_utils import connect_robot, safe_shutdown
 from config import WORKSPACE_LIMITS
-from mock_xarm import MockXArmAPI
+from camera_calibration import compare_color_intrinsics, load_eye_in_hand_calibration
 
 # Try importing RealSense SDK; fail gracefully with a clear message.
 try:
@@ -39,19 +37,15 @@ except ImportError:
     rs = None
 
 # -----------------------------------------------------------------------------
-# Eye-in-hand calibration (PLACEHOLDERS - replace with measured values)
+# Eye-in-hand calibration defaults (mock-only; real operation loads JSON)
 # -----------------------------------------------------------------------------
-# Camera pose relative to the robot TCP.  The Z sign assumes the camera is
-# mounted above the TCP when the tool points down; verify this physically.
+# Camera pose relative to the robot TCP. The calibration file replaces these.
 R_TCP_CAM = np.array([
     [1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0],
 ])
 T_TCP_CAM = np.array([50.0, 0.0, -100.0])  # optical center in TCP coordinates, mm
-
-# Keep real-arm motion disabled until R_TCP_CAM and the offset signs are verified.
-CALIBRATION_CONFIRMED = False
 
 # -----------------------------------------------------------------------------
 # Following parameters (all in mm unless noted)
@@ -276,6 +270,8 @@ def deproject_to_camera_frame(intrinsics, u, v, depth_m):
 
 
 def main():
+    global R_TCP_CAM, T_TCP_CAM
+
     print("=" * 65)
     print(" xArm 6: Example 08 - Hand Following")
     print("=" * 65)
@@ -283,6 +279,17 @@ def main():
     if rs is None:
         print("\n[ERROR] pyrealsense2 is not installed. Run: pip install pyrealsense2")
         return
+
+    try:
+        calibration = load_eye_in_hand_calibration(require_confirmed=True)
+    except Exception as exc:
+        print(f"\n[ABORT] Invalid camera calibration file: {exc}")
+        return
+    if calibration is None:
+        print("\n[ABORT] No confirmed eye-in-hand calibration found in camera_calibration.json.")
+        print("Run 09_eye_in_hand_calibration.py and confirm its validation result first.")
+        return
+    R_TCP_CAM, T_TCP_CAM, calibration_data = calibration
 
     try:
         tracker = create_hand_tracker()
@@ -308,19 +315,22 @@ def main():
     print(f"[INFO] Intrinsics: fx={intrinsics.fx:.1f}, fy={intrinsics.fy:.1f}, "
           f"ppx={intrinsics.ppx:.1f}, ppy={intrinsics.ppy:.1f}")
 
+    intrinsics_match, intrinsics_message = compare_color_intrinsics(
+        calibration_data, intrinsics, width, height
+    )
+    if not intrinsics_match:
+        print(f"[ABORT] {intrinsics_message}. Re-run 09 with this stream profile.")
+        pipeline.stop()
+        tracker.close()
+        return
+
     arm = connect_robot()
     pipeline_started = True
     try:
-        if not isinstance(arm, MockXArmAPI) and not CALIBRATION_CONFIRMED:
-            print("[ABORT] Eye-in-hand calibration is not confirmed.")
-            print("Verify R_TCP_CAM and T_TCP_CAM, then set CALIBRATION_CONFIRMED = True.")
-            return
-
         print("\n[INFO] Show your hand to the camera. Initial hover will be "
               f"{HAND_Z_OFFSET_INITIAL:.0f} mm above it.")
         print("[INFO] Targets outside the workspace are rejected, not clamped.")
-        print(f"[CALIBRATION] T_TCP_CAM={T_TCP_CAM.tolist()} mm; "
-              f"R_TCP_CAM identity={np.array_equal(R_TCP_CAM, np.eye(3))}")
+        print(f"[CALIBRATION] Loaded T_TCP_CAM={T_TCP_CAM.tolist()} mm")
         print("[INFO] Press 'q' or ESC to stop.\n")
 
         initial_samples = []

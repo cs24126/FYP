@@ -27,6 +27,8 @@ import numpy as np
 
 from robot_utils import connect_robot, safe_shutdown, is_within_limits
 from config import JOINT_READY_POSE
+from mock_xarm import MockXArmAPI
+from camera_calibration import compare_color_intrinsics, load_eye_in_hand_calibration
 
 # ==============================================================================
 # Eye-in-Hand Calibration (camera mounted on the robot/gripper)
@@ -36,14 +38,14 @@ from config import JOINT_READY_POSE
 #   P_tcp  = R_TCP_CAM @ P_cam + T_TCP_CAM
 #   P_base = R_base_tcp @ P_tcp + T_base_tcp
 #
-# R_TCP_CAM is still a placeholder and must match the camera mounting
-# orientation. T_TCP_CAM is the optical center in TCP coordinates, in mm.
+# These defaults are for mock-only demonstrations. Real operation loads the
+# confirmed transform from camera_calibration.json.
 R_TCP_CAM = np.array([
     [1.0, 0.0, 0.0],
     [0.0, 1.0, 0.0],
     [0.0, 0.0, 1.0],
 ])
-T_TCP_CAM = np.array([50.0, 0.0, -100.0])  # assumes camera is 100 mm above TCP when tool points down
+T_TCP_CAM = np.array([50.0, 0.0, -100.0])
 
 # Optional TCP-to-suction-nozzle XY offset in millimeters.
 TOOL_OFFSET_XY = (0.0, 0.0)
@@ -110,7 +112,8 @@ def load_square_detector():
         return None, None
 
 
-def detect_square_with_camera(detector, timeout_s=DETECTION_TIMEOUT_S, stable_frames=STABLE_FRAMES):
+def detect_square_with_camera(detector, calibration_data=None,
+                              timeout_s=DETECTION_TIMEOUT_S, stable_frames=STABLE_FRAMES):
     """
     Stream the D435, show live RGB + depth feedback, and return the 3D camera
     point (meters) of the largest square after a stable detection.
@@ -129,6 +132,15 @@ def detect_square_with_camera(detector, timeout_s=DETECTION_TIMEOUT_S, stable_fr
         print("  2. Install dependencies: pip install -r requirements.txt")
         print("  3. Verify the camera in Intel RealSense Viewer.")
         return None
+
+    if calibration_data is not None:
+        matches, message = compare_color_intrinsics(
+            calibration_data, detector.intrinsics, detector.width, detector.height
+        )
+        if not matches:
+            print(f"[ERROR] {message}. Re-run 09 with this color stream profile.")
+            detector.stop()
+            return None
 
     window_name = "xArm 6 Vision - Square Detection (q/ESC to cancel)"
     cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
@@ -266,6 +278,8 @@ def execute_vision_pick(arm, target_robot_xyz, place_robot_xyz, z_clearance=60.0
 
 
 def main():
+    global R_TCP_CAM, T_TCP_CAM
+
     print("=" * 65)
     print(" xArm 6 + Intel RealSense D435: Vision-Guided Pick & Place")
     print("=" * 65)
@@ -274,6 +288,22 @@ def main():
     arm = connect_robot()
 
     try:
+        try:
+            calibration = load_eye_in_hand_calibration(require_confirmed=True)
+        except Exception as exc:
+            print(f"[ABORT] Invalid camera calibration file: {exc}")
+            return
+
+        calibration_data = None
+        if calibration is not None:
+            R_TCP_CAM, T_TCP_CAM, calibration_data = calibration
+            print("[CALIBRATION] Loaded confirmed eye-in-hand transform from camera_calibration.json")
+        elif isinstance(arm, MockXArmAPI):
+            print("[WARNING] No confirmed calibration file; mock run uses placeholder transform only.")
+        else:
+            print("[ABORT] No confirmed camera_calibration.json. Run 09_eye_in_hand_calibration.py first.")
+            return
+
         # 2. Get the object position from the live camera or the hardcoded demo point
         if USE_LIVE_CAMERA:
             RealSenseSquareDetector, rs = load_square_detector()
@@ -284,7 +314,9 @@ def main():
                 return
 
             detector = RealSenseSquareDetector(width=640, height=480, fps=30)
-            detected_cam_point = detect_square_with_camera(detector)
+            detected_cam_point = detect_square_with_camera(
+                detector, calibration_data=calibration_data
+            )
             if detected_cam_point is None:
                 print("[ABORT] No valid square detection. Pick-and-place not executed.")
                 return

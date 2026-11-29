@@ -2,7 +2,7 @@
 
 A collection of runnable Python tutorials for the **UFACTORY xArm 6** manipulator and the **Intel RealSense D435** depth camera. The examples cover joint and Cartesian motion, vacuum suction control, pick-and-place, depth measurement, eye-in-hand calibration, vision-guided grasping, and real-time hand following.
 
-All scripts fall back to a built-in mock simulator when the robot is unreachable, so most demos can be tested offline.
+Most robot demos fall back to a built-in mock simulator when the robot is unreachable. The eye-in-hand calibration script requires a real xArm and camera.
 
 ## Features
 
@@ -23,6 +23,7 @@ All scripts fall back to a built-in mock simulator when the robot is unreachable
 | `requirements.txt` | Python dependencies |
 | `config.py` | Robot IP, workspace limits, speeds, and joint presets |
 | `robot_utils.py` | Connection, initialization, safety checks, and shutdown helpers |
+| `camera_calibration.py` | Loads/validates the shared `camera_calibration.json` |
 | `mock_xarm.py` | Mock `XArmAPI` simulator for offline development |
 | `01_test_connection.py` | Network, firmware, joint, and TCP telemetry check |
 | `02_joint_control.py` | Joint-space positioning and homing |
@@ -32,6 +33,7 @@ All scripts fall back to a built-in mock simulator when the robot is unreachable
 | `06_realsense_depth_measurement.py` | RealSense + OpenCV square detection and depth measurement |
 | `07_vision_guided_pick_and_place.py` | Live square detection, camera feedback, and autonomous suction pick-and-place |
 | `08_hand_following.py` | Real-time hand tracking and constant-height following (MediaPipe Tasks backend) |
+| `09_eye_in_hand_calibration.py` | Interactive checkerboard eye-in-hand calibration |
 
 ## Requirements
 
@@ -51,12 +53,19 @@ Dependencies include `xarm-python-sdk`, `pyrealsense2`, `opencv-python`, `numpy`
 
 ### 1. Offline / mock mode
 
-Run any demo without a robot:
+Run non-calibration demos without a robot:
 
 ```powershell
 python 01_test_connection.py
 python 05_pick_and_place.py
+$env:USE_LIVE_CAMERA = "0"
 python 07_vision_guided_pick_and_place.py
+```
+
+For real-arm vision demos, calibrate the camera first:
+
+```powershell
+python 09_eye_in_hand_calibration.py
 ```
 
 To force the mock simulator without attempting a hardware connection, set:
@@ -161,9 +170,13 @@ P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
 P_base = R_base_tcp * P_tcp + T_base_tcp
 ```
 
-`R_TCP_CAM` and `T_TCP_CAM` describe the camera pose relative to the TCP. `07` and `08` currently assume `T_TCP_CAM = [50, 0, -100]` mm: +50 mm TCP-X and the camera 100 mm above the TCP when the tool points down. Verify the signs against the physical mount. `R_TCP_CAM` is still a placeholder and must match the camera's actual orientation before running on hardware.
+`09_eye_in_hand_calibration.py` estimates `R_TCP_CAM` and `T_TCP_CAM` from a stationary checkerboard and varied robot TCP poses, then saves them to `camera_calibration.json`. `07` and `08` load only a calibration explicitly confirmed at the end of `09`; they do not use the old placeholder transform for real-arm operation.
 
-The RealSense D435i field of view is handled by the camera intrinsics: `06` aligns depth to color and uses `rs2_deproject_pixel_to_point()` to convert the detected pixel and measured depth into camera-frame XYZ. Do not add a separate FOV scaling factor.
+Recommended checkerboard: **9 x 6 inner corners**, with **25 mm square sides**. The printed board is 10 x 7 squares, about 250 x 175 mm overall. Measure the actual square side accurately. Fix the board to the table/base, keep it stationary, and capture at least 10 poses, preferably 15-20, with varied TCP rotations. The prompt recommends starting about 0.4-0.7 m from the camera; also move the board across the image, including off-center areas.
+
+Run `09`, manually jog the arm to each pose, press `C` to capture, and press `Q` to solve. Use `R` if the highlighted board-origin corner needs its ordering reversed to match the physical marked corner. The script reports a fixed-board consistency RMS and only marks the result confirmed after the explicit `CONFIRM` prompt and an acceptable RMS.
+
+The RealSense D435i field of view is handled by the camera intrinsics: `06` aligns depth to color and uses `rs2_deproject_pixel_to_point()` to convert the detected pixel and measured depth into camera-frame XYZ. Do not add a separate FOV scaling factor. `06` compares its live color-stream intrinsics with the saved file but continues using the live sensor intrinsics; `07` and `08` use the saved camera-to-TCP transform.
 
 `TOOL_OFFSET_XY` separately compensates for a suction nozzle that is offset from the TCP.
 
@@ -202,7 +215,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-`08` uses the hand's deprojected camera-frame X/Y error to make small, rate-limited TCP corrections toward the D435i principal point, while controlling TCP height from the transformed hand position. The preview marks the principal point, detected hand pixel, and correction direction. Confirm the calibration and set `CALIBRATION_CONFIRMED = True` before enabling real-arm motion. Mock runs are allowed without that confirmation.
+`08` uses the hand's deprojected camera-frame X/Y error to make small, rate-limited TCP corrections toward the D435i principal point, while controlling TCP height from the transformed hand position. The preview marks the principal point, detected hand pixel, and correction direction. It requires a confirmed `camera_calibration.json` from `09` before it will start following.
 
 ## Safety
 
@@ -219,7 +232,7 @@ python 08_hand_following.py
 | :--- | :--- |
 | Robot not found | `ping 192.168.1.185`, confirm the PC is on `192.168.1.0/24`, check `XARM_IP` |
 | Script runs but robot does not move | Check the console for `SIMULATOR/MOCK mode`; the hardware connection probably failed |
-| `08` detects a hand but does not command motion | Check the overlay status; real motion also requires verified calibration and `CALIBRATION_CONFIRMED = True` |
+| `08` detects a hand but does not command motion | Check the overlay status and verify `camera_calibration.json` has `motion_confirmed: true` |
 | RealSense not detected | Use a USB 3.0 port and test the camera in Intel RealSense Viewer |
 | MediaPipe import error | Run `pip install -r requirements.txt` |
 | `module 'mediapipe' has no attribute 'solutions'` | Not used by `08`; it uses `mediapipe.tasks`. Download `hand_landmarker.task` and set `HAND_MODEL_PATH` |

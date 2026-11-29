@@ -1,6 +1,6 @@
 # AGENTS.md — xArm 6 + RealSense FYP
 
-Standalone Python demo scripts. No package, tests, linter, CI, or git. Each `NN_*.py` is a runnable tutorial; shared logic lives in `config.py`, `robot_utils.py`, and `mock_xarm.py`. Run from the repo root so the flat imports resolve.
+Standalone Python demo scripts. No package, tests, linter, CI, or git. Each `NN_*.py` is a runnable tutorial; shared logic lives in `config.py`, `robot_utils.py`, `mock_xarm.py`, and `camera_calibration.py`. Run from the repo root so the flat imports resolve.
 
 ## Commands
 
@@ -9,6 +9,7 @@ pip install -r requirements.txt
 python 01_test_connection.py
 python 07_vision_guided_pick_and_place.py
 python 06_realsense_depth_measurement.py   # needs D435 on USB 3.0; q/ESC exits
+python 09_eye_in_hand_calibration.py        # requires real xArm + fixed checkerboard
 ```
 
 - No automated tests. Verify a change by running the affected demo; it falls back to the mock when hardware is unreachable, so most scripts run offline.
@@ -26,12 +27,13 @@ python 06_realsense_depth_measurement.py   # needs D435 on USB 3.0; q/ESC exits
 - Units are degrees + millimeters (`IS_RADIAN = False`). `get_position()`/`set_position()` order is `[x, y, z, roll, pitch, yaw]`; tool pointing straight down is `(180, 0, 0)`.
 - Cartesian targets must pass `is_within_limits()` from `config.WORKSPACE_LIMITS` (X min 150, Z floor 60 mm). Never descend below `z_min`.
 - Camera output is meters; convert to mm before robot commands.
-- `07_vision_guided_pick_and_place.py` is **eye-in-hand**: it reads the current TCP pose and applies `R_TCP_CAM` / `T_TCP_CAM` (camera-to-TCP calibration, including X/Y/Z offset). Do not replace this with a fixed camera-to-base transform. `TOOL_OFFSET_XY` is a separate nozzle offset.
-- `08_hand_following.py` is also **eye-in-hand**: it reads the current TCP pose each frame and targets the camera optical axis. Its current `T_TCP_CAM` assumes `[50, 0, -100]` mm and `R_TCP_CAM` is a placeholder; real motion is gated by `CALIBRATION_CONFIRMED`.
+- `09_eye_in_hand_calibration.py` uses a stationary 9x6-inner-corner checkerboard with measured 25 mm squares by default. Capture 10+ varied TCP poses; it writes `camera_calibration.json` and only marks it confirmed after validation and explicit operator confirmation.
+- `07_vision_guided_pick_and_place.py` and `08_hand_following.py` are **eye-in-hand**: both load `R_TCP_CAM` / `T_TCP_CAM` from a confirmed `camera_calibration.json`. Do not replace this with a fixed camera-to-base transform or reintroduce placeholder transforms for real operation.
+- `06` remains robot-independent and uses the live RealSense intrinsics; it only compares them with the saved camera profile for resolution/intrinsics consistency.
 - Keep `06` independent of the robot. `07` uses live square detection by default; `USE_LIVE_CAMERA=0` selects the hardcoded demo point.
 - `08` uses the MediaPipe Tasks `HandLandmarker` API only; it needs `hand_landmarker.task` via `HAND_MODEL_PATH`. Do not add a `mediapipe.solutions` dependency.
 - Continuous tracking loops are the only place `wait=False` is appropriate; throttle commands as `08` does.
-- New tutorials: name `09_*.py`, follow the `main()` + `if __name__ == "__main__"` + `try/finally safe_shutdown(arm)` pattern.
+- New tutorials: name `10_*.py` (09 is the calibration workflow), follow the `main()` + `if __name__ == "__main__"` + `try/finally safe_shutdown(arm)` pattern.
 
 ## Known inconsistency
 

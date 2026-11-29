@@ -15,6 +15,7 @@ Requirements:
 
 import cv2
 import numpy as np
+from camera_calibration import compare_color_intrinsics, load_camera_calibration
 
 # Try importing pyrealsense2
 try:
@@ -73,6 +74,19 @@ class RealSenseSquareDetector:
         color_stream = profile.get_stream(rs.stream.color).as_video_stream_profile()
         self.intrinsics = color_stream.get_intrinsics()
         print(f"[INFO] Camera Intrinsics: fx={self.intrinsics.fx:.1f}, fy={self.intrinsics.fy:.1f}, ppx={self.intrinsics.ppx:.1f}, ppy={self.intrinsics.ppy:.1f}")
+
+        try:
+            calibration = load_camera_calibration()
+            if calibration is None:
+                print("[INFO] No shared camera calibration file; using live RealSense intrinsics.")
+            else:
+                matches, message = compare_color_intrinsics(
+                    calibration, self.intrinsics, self.width, self.height
+                )
+                level = "INFO" if matches else "WARNING"
+                print(f"[{level}] {message}; 06 continues using live RealSense intrinsics.")
+        except Exception as exc:
+            print(f"[WARNING] Could not read optional camera_calibration.json: {exc}")
 
         # Optional: Initialize real-time depth filters
         self.spatial_filter = rs.spatial_filter()
