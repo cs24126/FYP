@@ -34,6 +34,7 @@ Most robot demos fall back to a built-in mock simulator when the robot is unreac
 | `07_vision_guided_pick_and_place.py` | Live square detection, camera feedback, and autonomous suction pick-and-place |
 | `08_hand_following.py` | Real-time hand tracking and constant-height following (MediaPipe Tasks backend) |
 | `09_eye_in_hand_calibration.py` | Interactive checkerboard eye-in-hand calibration |
+| `10_vision_guided_pick_and_place_servo.py` | New square pick-and-place variant using the saved visual-servo Jacobian; leaves `07` unchanged |
 
 ## Requirements
 
@@ -209,7 +210,7 @@ Behavior:
 - Hand position is median-filtered and each streamed step is rate-limited; the measured TCP pose is refreshed every frame
 - Motion is refused in mock/simulation mode; the operator must type `FOLLOW` to arm it
 - The vacuum must already be off; the demo does not actuate the gripper
-- Losing the palm for 0.5 seconds pauses the arm and requires restarting the demo
+- If the palm or valid depth is lost, the arm holds its current pose and waits up to **30 seconds** for reacquisition; it resumes after the hand stabilizes or exits if the timeout expires
 
 Run it with a D435 and robot connected:
 
@@ -225,6 +226,16 @@ python 08_hand_following.py
 ```
 
 `08` does not require `09` or `camera_calibration.json`; it uses live D435i intrinsics/depth, plus the saved in-file-demo Jacobian described above. It still requires the Tasks model file. The preview shows marker pixel error and TCP correction. Invalid or missing depth never generates a new motion target.
+
+## Servo-Guided Square Pick and Place
+
+`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height. After a stable centered target, the TCP moves **+50 mm in base X**, then **-200 mm in base Z**, activates vacuum, and completes the place sequence using the same bin coordinates as `07`.
+
+Run it with the physical xArm and D435i connected:
+
+```powershell
+python 10_vision_guided_pick_and_place_servo.py
+```
 
 ## Safety
 

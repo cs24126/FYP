@@ -55,7 +55,7 @@ MIN_SERVO_UPDATE_DT_S = 0.01
 STABLE_FRAMES = 5
 INITIAL_STABILITY_PIXELS = 12.0
 INITIAL_STABILITY_DEPTH_M = 0.06
-HAND_LOSS_TIMEOUT_S = 0.5
+HAND_RETURN_TIMEOUT_S = 30.0
 
 # Camera optical-center position in the configured robot TCP frame.
 # Based on the supplied mount offset: x=50 mm, z=100 mm from the TCP.
@@ -872,6 +872,7 @@ def main():
 
             status = "Show palm to camera"
             depth_m = 0.0
+            hand_measurement_valid = False
             servo_speed = FOLLOW_TCP_SPEED
             marker_offset_debug = "Marker offset px: not detected"
             tcp_error_debug = "TCP correction mm: --"
@@ -905,6 +906,7 @@ def main():
                     depth_frame, pixel[0], pixel[1], width, height
                 )
                 if depth_m > 0:
+                    hand_measurement_valid = True
                     loss_started_at = None
                     observation = np.array(
                         [pixel[0], pixel[1], depth_m], dtype=float
@@ -1000,24 +1002,28 @@ def main():
                                 status = "Limited TCP step outside workspace; holding"
                 else:
                     status = "Palm depth invalid; holding current pose"
-                    if follow_started and loss_started_at is None:
-                        loss_started_at = time.monotonic()
             elif follow_started:
                 status = "Palm lost; holding current pose"
+
+            if follow_started and not hand_measurement_valid:
                 if loss_started_at is None:
                     loss_started_at = time.monotonic()
-
-            if follow_started and loss_started_at is not None:
-                if time.monotonic() - loss_started_at >= HAND_LOSS_TIMEOUT_S:
-                    status = "Palm lost; stopping arm and requiring manual restart"
-                    print(f"[STOP] {status}")
-                    try:
-                        stop_code = arm.set_state(3)
-                        if stop_code != 0:
-                            print(f"[WARNING] xArm pause returned {stop_code}")
-                    except Exception as exc:
-                        print(f"[WARNING] Could not pause xArm after hand loss: {exc}")
+                    hand_samples.clear()
+                    print(
+                        "[INFO] Hand lost or depth invalid; holding the current "
+                        f"pose for up to {HAND_RETURN_TIMEOUT_S:.0f} seconds."
+                    )
+                elapsed_loss = time.monotonic() - loss_started_at
+                remaining = max(0.0, HAND_RETURN_TIMEOUT_S - elapsed_loss)
+                status = f"Hand missing; holding position. Return within {remaining:.0f}s"
+                if elapsed_loss >= HAND_RETURN_TIMEOUT_S:
+                    print(
+                        f"[STOP] Hand did not return within "
+                        f"{HAND_RETURN_TIMEOUT_S:.0f} seconds; exiting."
+                    )
                     break
+            elif follow_started and loss_started_at is None and len(hand_samples) < STABLE_FRAMES:
+                status = f"Hand reacquired; stabilizing: {len(hand_samples)}/{STABLE_FRAMES}"
 
             result = arm.set_servo_cartesian(
                 servo_target.tolist(),
