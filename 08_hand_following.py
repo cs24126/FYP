@@ -5,8 +5,8 @@ The D435i tracks the center of the palm. The camera optical center is commanded
 to remain 200 mm above that point in robot-base Z. This demo does not load or
 depend on output from 09_eye_in_hand_calibration.py. The camera-to-TCP transform
 uses the known mount offset below. Marker-relative camera coordinates are mapped
-to robot-base offsets as (-x, -y, -z). RealSense intrinsics are read directly
-from the stream.
+with the empirical quadrant sign mask [+1, -1, -1, +1] (top-left, top-right,
+bottom-left, bottom-right). RealSense intrinsics are read directly from the stream.
 
 Requires the MediaPipe Tasks model file. Set HAND_MODEL_PATH to its location or
 place hand_landmarker.task in the repository root.
@@ -53,6 +53,16 @@ STABLE_FRAMES = 5
 STABILITY_RADIUS_MM = 40.0
 HAND_JUMP_REJECT_MM = 100.0
 HAND_LOSS_TIMEOUT_S = 0.5
+
+# Empirical lateral correction for the observed quadrant-dependent image
+# response. Order: top-left, top-right, bottom-left, bottom-right.
+QUADRANT_SIGN_MASK = {
+    "top_left": 1.0,
+    "top_right": -1.0,
+    "bottom_left": -1.0,
+    "bottom_right": 1.0,
+}
+QUADRANT_SWITCH_MARGIN_PX = 12.0
 
 # Camera optical-center position in the configured robot TCP frame.
 # Based on the supplied mount offset: x=50 mm, z=100 mm from the TCP.
@@ -193,11 +203,27 @@ def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
     return rz @ ry @ rx
 
 
-def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm):
-    """Map the hand point into base mm using the observed (-x, -y, -z) mapping.
+def quadrant_sign_for_pixel(pixel, image_center, previous_sign=None):
+    """Return quadrant mask sign, with a small hysteresis band near image axes."""
+    dx = float(pixel[0]) - float(image_center[0])
+    dy = float(pixel[1]) - float(image_center[1])
+    if (previous_sign is not None and
+            (abs(dx) < QUADRANT_SWITCH_MARGIN_PX or
+             abs(dy) < QUADRANT_SWITCH_MARGIN_PX)):
+        return previous_sign
+    if dy < 0:
+        return QUADRANT_SIGN_MASK["top_left" if dx < 0 else "top_right"]
+    return QUADRANT_SIGN_MASK["bottom_left" if dx < 0 else "bottom_right"]
+
+
+def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm,
+                         quadrant_sign):
+    """Map the hand point into base mm with a quadrant-specific X/Y correction.
 
     p_camera_center_base = t_base_tcp + R_base_tcp @ t_tcp_cam
-    p_hand_base = p_camera_center_base + [-x_camera, -y_camera, -z_camera]
+    p_hand_base = p_camera_center_base
+        + quadrant_sign * [-x_camera, -y_camera, 0]
+        + [0, 0, -z_camera]
     """
     camera_point_mm = np.asarray(camera_point_m, dtype=float) * 1000.0
     rotation_base_tcp = rpy_to_matrix(*tcp_pose[3:6])
@@ -206,8 +232,8 @@ def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm):
         + np.asarray(tcp_pose[:3], dtype=float)
     )
     camera_offset_base = np.array([
-        -camera_point_mm[0],
-        -camera_point_mm[1],
+        quadrant_sign * -camera_point_mm[0],
+        quadrant_sign * -camera_point_mm[1],
         -camera_point_mm[2],
     ])
     point_base = camera_center_base + camera_offset_base
@@ -325,7 +351,7 @@ def main():
         "[MOUNT] Using camera-to-TCP offset "
         f"T_TCP_CAM={translation_tcp_cam.tolist()} mm."
     )
-    print("[MOUNT] Marker offsets map to base as camera (-x, -y, -z).")
+    print("[MOUNT] Applying the lateral quadrant sign mask [+1, -1, -1, +1].")
 
     try:
         tracker = TasksHandTracker()
@@ -378,7 +404,7 @@ def main():
 
         print("\n[SAFETY CHECK]")
         print("- The 200 mm offset is vertical robot-base Z, from hand to camera center.")
-        print("- Marker XYZ maps to base as camera (-x, -y, -z).")
+        print("- Lateral marker correction uses [+1, -1, -1, +1] by image quadrant.")
         print("- Update the mount constants in this file if the physical setup differs.")
         print("- RealSense depth and color intrinsics come from the live camera stream.")
         print("- Targets outside WORKSPACE_LIMITS are rejected, never clamped.")
@@ -425,6 +451,7 @@ def main():
         follow_started = False
         loss_started_at = None
         last_servo_command_at = time.monotonic()
+        last_quadrant_sign = None
 
         while True:
             frames = pipeline.wait_for_frames()
@@ -451,6 +478,8 @@ def main():
             depth_m = 0.0
             servo_target = None
             servo_speed = FOLLOW_TCP_SPEED
+            marker_offset_debug = "Marker offset px: not detected"
+            tcp_error_debug = "TCP goal error mm: --"
 
             state_code, arm_state = arm.get_state()
             if state_code != 0:
@@ -471,6 +500,20 @@ def main():
 
             if pixel is not None:
                 tracker.draw(color_image, landmarks, pixel)
+                quadrant_sign = quadrant_sign_for_pixel(
+                    pixel, image_center, last_quadrant_sign
+                )
+                quadrant_changed = (
+                    last_quadrant_sign is not None
+                    and quadrant_sign != last_quadrant_sign
+                )
+                if quadrant_changed:
+                    hand_samples.clear()
+                last_quadrant_sign = quadrant_sign
+                marker_offset_debug = (
+                    f"Marker offset px: dx={pixel[0] - image_center[0]}, "
+                    f"dy={pixel[1] - image_center[1]}, q={quadrant_sign:+.0f}"
+                )
                 depth_m = robust_depth_at(
                     depth_frame, pixel[0], pixel[1], width, height
                 )
@@ -483,6 +526,7 @@ def main():
                         camera_point_m,
                         tcp_pose,
                         translation_tcp_cam,
+                        quadrant_sign,
                     )
 
                     if hand_samples:
@@ -500,8 +544,10 @@ def main():
                     hand_samples.append(hand_base)
 
                     if len(hand_samples) < STABLE_FRAMES:
+                        prefix = "Quadrant changed; " if quadrant_changed else ""
                         status = (
-                            f"Stabilizing hand: {len(hand_samples)}/{STABLE_FRAMES}"
+                            f"{prefix}stabilizing hand: "
+                            f"{len(hand_samples)}/{STABLE_FRAMES}"
                         )
                     else:
                         follow_started = True
@@ -516,6 +562,11 @@ def main():
                             tcp_pose,
                             rotation_base_tcp,
                             translation_tcp_cam,
+                        )
+                        tcp_error = tcp_goal[:3] - tcp_pose[:3]
+                        tcp_error_debug = (
+                            "TCP goal error mm: "
+                            f"{np.round(tcp_error).astype(int).tolist()}"
                         )
                         status = (
                             "Palm base "
@@ -595,6 +646,14 @@ def main():
             cv2.putText(
                 color_image, status, (15, 50),
                 cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 1
+            )
+            cv2.putText(
+                color_image, marker_offset_debug, (15, 75),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1
+            )
+            cv2.putText(
+                color_image, tcp_error_debug, (15, 98),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1
             )
             cv2.imshow(window_name, color_image)
             key = cv2.waitKey(1) & 0xFF
