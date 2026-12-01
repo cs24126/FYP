@@ -241,7 +241,7 @@ python 08_hand_following.py
 | MediaPipe import error | Run `pip install -r requirements.txt` |
 | `module 'mediapipe' has no attribute 'solutions'` | Not used by `08`; it uses `mediapipe.tasks`. Download `hand_landmarker.task` and set `HAND_MODEL_PATH` |
 | `07` never detects a square | Improve lighting, place the object 0.3–2.0 m away, and check that its area/aspect ratio falls inside the detector limits |
-| `08` depth reads zero | Avoid reflective/dark surfaces; its valid-depth filter is 0.18–2.0 m, but depth near the 200 mm target distance may be unreliable |
+| `08` depth reads zero | Avoid reflective/dark surfaces; its valid-depth filter is 0.10–2.0 m, but close-range D435i depth may still be unreliable |
 | Safety abort in `03_cartesian_control.py` | Its target `(35, 0, 25)` is outside the configured limits; update the coordinates before running |
 
 ## Notes

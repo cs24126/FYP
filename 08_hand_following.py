@@ -39,7 +39,10 @@ HAND_HEIGHT_ABOVE_MM = 200.0
 FOLLOW_TCP_SPEED = 40.0
 SLOW_TCP_SPEED = 20.0
 SLOWDOWN_MARGIN_MM = 50.0
-MIN_DEPTH_M = 0.18
+# D435i can return usable close-range samples below the 200 mm follow height.
+# The robust patch rejects zero/out-of-range pixels; if it still has no depth,
+# the controller holds rather than inventing a hand position.
+MIN_DEPTH_M = 0.10
 MAX_DEPTH_M = 2.0
 DEPTH_PATCH_RADIUS = 4
 TARGET_DEADZONE_MM = 4.0
@@ -194,7 +197,10 @@ def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
 
 
 def camera_point_to_base(camera_point_m, tcp_pose, rotation_tcp_cam, translation_tcp_cam_mm):
-    """Transform a RealSense camera-frame point (meters) into robot-base mm."""
+    """Transform camera XYZ into base XYZ in mm.
+
+    p_base = t_base_tcp + R_base_tcp @ (R_tcp_cam @ p_camera + t_tcp_cam)
+    """
     camera_point_mm = np.asarray(camera_point_m, dtype=float) * 1000.0
     point_tcp = rotation_tcp_cam @ camera_point_mm + translation_tcp_cam_mm
     rotation_base_tcp = rpy_to_matrix(*tcp_pose[3:6])
@@ -373,7 +379,7 @@ def main():
         print("- Targets outside WORKSPACE_LIMITS are rejected, never clamped.")
         print("- Hand loss for 0.5 s stops the follow loop; restart to resume.")
         print("- The vacuum is verified off and will not be actuated by this demo.")
-        print("- 200 mm is close to the D435i near-depth limit; invalid depth means no motion.")
+        print("- Close-range D435i depth can be unreliable; invalid depth means no motion.")
         print("- Keep the workspace clear.")
         print("Type FOLLOW to arm continuous hand-following, or anything else to abort.")
         try:
