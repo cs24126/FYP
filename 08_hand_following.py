@@ -5,7 +5,7 @@ The D435i tracks the center of the palm. The camera optical center is commanded
 to remain 200 mm above that point in robot-base Z. This demo does not load or
 depend on output from 09_eye_in_hand_calibration.py. The camera-to-TCP transform
 uses the known mount offset below. Marker-relative camera coordinates are mapped
-to robot-base offsets as (+x, +y, -z). RealSense intrinsics are read directly
+to robot-base offsets as (-x, -y, -z). RealSense intrinsics are read directly
 from the stream.
 
 Requires the MediaPipe Tasks model file. Set HAND_MODEL_PATH to its location or
@@ -194,10 +194,10 @@ def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
 
 
 def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm):
-    """Map the hand point into base mm using the requested (+x, +y, -z) rule.
+    """Map the hand point into base mm using the observed (-x, -y, -z) mapping.
 
     p_camera_center_base = t_base_tcp + R_base_tcp @ t_tcp_cam
-    p_hand_base = p_camera_center_base + [x_camera, y_camera, -z_camera]
+    p_hand_base = p_camera_center_base + [-x_camera, -y_camera, -z_camera]
     """
     camera_point_mm = np.asarray(camera_point_m, dtype=float) * 1000.0
     rotation_base_tcp = rpy_to_matrix(*tcp_pose[3:6])
@@ -206,8 +206,8 @@ def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm):
         + np.asarray(tcp_pose[:3], dtype=float)
     )
     camera_offset_base = np.array([
-        camera_point_mm[0],
-        camera_point_mm[1],
+        -camera_point_mm[0],
+        -camera_point_mm[1],
         -camera_point_mm[2],
     ])
     point_base = camera_center_base + camera_offset_base
@@ -325,7 +325,7 @@ def main():
         "[MOUNT] Using camera-to-TCP offset "
         f"T_TCP_CAM={translation_tcp_cam.tolist()} mm."
     )
-    print("[MOUNT] Marker offsets map to base as camera (+x, +y, -z).")
+    print("[MOUNT] Marker offsets map to base as camera (-x, -y, -z).")
 
     try:
         tracker = TasksHandTracker()
@@ -378,7 +378,7 @@ def main():
 
         print("\n[SAFETY CHECK]")
         print("- The 200 mm offset is vertical robot-base Z, from hand to camera center.")
-        print("- Marker XYZ maps to base as camera (+x, +y, -z).")
+        print("- Marker XYZ maps to base as camera (-x, -y, -z).")
         print("- Update the mount constants in this file if the physical setup differs.")
         print("- RealSense depth and color intrinsics come from the live camera stream.")
         print("- Targets outside WORKSPACE_LIMITS are rejected, never clamped.")
