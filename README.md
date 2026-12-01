@@ -196,7 +196,7 @@ By default, `07` streams the D435, detects a square, and shows combined RGB + de
 Behavior:
 
 - Waits for five stable detections, then follows at a **200 mm camera-center-to-palm vertical offset**
-- Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm and assumes camera axes are aligned with TCP axes; these constants can be edited for the actual mount
+- Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm and maps marker offsets to base as `(+x, +y, -z)`; edit the mount offset for the actual setup
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
 - Speed is halved when the target is within **50 mm** of any workspace limit
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped

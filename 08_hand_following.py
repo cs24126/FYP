@@ -4,8 +4,9 @@ Example 08: Eye-in-hand RealSense hand following with the UFACTORY xArm 6.
 The D435i tracks the center of the palm. The camera optical center is commanded
 to remain 200 mm above that point in robot-base Z. This demo does not load or
 depend on output from 09_eye_in_hand_calibration.py. The camera-to-TCP transform
-is specified below from the known mount offset, with camera axes assumed
-aligned to the TCP axes. RealSense intrinsics are read directly from the stream.
+uses the known mount offset below. Marker-relative camera coordinates are mapped
+to robot-base offsets as (+x, +y, -z). RealSense intrinsics are read directly
+from the stream.
 
 Requires the MediaPipe Tasks model file. Set HAND_MODEL_PATH to its location or
 place hand_landmarker.task in the repository root.
@@ -53,12 +54,8 @@ STABILITY_RADIUS_MM = 40.0
 HAND_JUMP_REJECT_MM = 100.0
 HAND_LOSS_TIMEOUT_S = 0.5
 
-# Camera optical-center transform in the configured robot TCP frame.
+# Camera optical-center position in the configured robot TCP frame.
 # Based on the supplied mount offset: x=50 mm, z=100 mm from the TCP.
-# This assumes camera axes are parallel to the TCP axes. If the camera is
-# mounted with a different orientation, update R_TCP_CAM (no 09 calibration
-# file or depth calibration is used by this demo).
-R_TCP_CAM = np.eye(3, dtype=float)
 T_TCP_CAM_MM = np.array([50.0, 0.0, 100.0], dtype=float)
 
 COLOR_WIDTH = 640
@@ -196,15 +193,24 @@ def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
     return rz @ ry @ rx
 
 
-def camera_point_to_base(camera_point_m, tcp_pose, rotation_tcp_cam, translation_tcp_cam_mm):
-    """Transform camera XYZ into base XYZ in mm.
+def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm):
+    """Map the hand point into base mm using the requested (+x, +y, -z) rule.
 
-    p_base = t_base_tcp + R_base_tcp @ (R_tcp_cam @ p_camera + t_tcp_cam)
+    p_camera_center_base = t_base_tcp + R_base_tcp @ t_tcp_cam
+    p_hand_base = p_camera_center_base + [x_camera, y_camera, -z_camera]
     """
     camera_point_mm = np.asarray(camera_point_m, dtype=float) * 1000.0
-    point_tcp = rotation_tcp_cam @ camera_point_mm + translation_tcp_cam_mm
     rotation_base_tcp = rpy_to_matrix(*tcp_pose[3:6])
-    point_base = rotation_base_tcp @ point_tcp + np.asarray(tcp_pose[:3], dtype=float)
+    camera_center_base = (
+        rotation_base_tcp @ translation_tcp_cam_mm
+        + np.asarray(tcp_pose[:3], dtype=float)
+    )
+    camera_offset_base = np.array([
+        camera_point_mm[0],
+        camera_point_mm[1],
+        -camera_point_mm[2],
+    ])
+    point_base = camera_center_base + camera_offset_base
     return point_base, rotation_base_tcp
 
 
@@ -314,13 +320,12 @@ def main():
         print("[ERROR] pyrealsense2 is unavailable. Install requirements.txt.")
         return
 
-    rotation_tcp_cam = R_TCP_CAM.copy()
     translation_tcp_cam = T_TCP_CAM_MM.copy()
     print(
-        "[MOUNT] Using R_TCP_CAM as configured in this file and "
+        "[MOUNT] Using camera-to-TCP offset "
         f"T_TCP_CAM={translation_tcp_cam.tolist()} mm."
     )
-    print("[MOUNT] Confirm the camera axes are aligned with the configured TCP axes.")
+    print("[MOUNT] Marker offsets map to base as camera (+x, +y, -z).")
 
     try:
         tracker = TasksHandTracker()
@@ -373,7 +378,7 @@ def main():
 
         print("\n[SAFETY CHECK]")
         print("- The 200 mm offset is vertical robot-base Z, from hand to camera center.")
-        print("- R_TCP_CAM is identity by default; verify camera axes align with TCP axes.")
+        print("- Marker XYZ maps to base as camera (+x, +y, -z).")
         print("- Update the mount constants in this file if the physical setup differs.")
         print("- RealSense depth and color intrinsics come from the live camera stream.")
         print("- Targets outside WORKSPACE_LIMITS are rejected, never clamped.")
@@ -477,7 +482,6 @@ def main():
                     hand_base, rotation_base_tcp = camera_point_to_base(
                         camera_point_m,
                         tcp_pose,
-                        rotation_tcp_cam,
                         translation_tcp_cam,
                     )
 
