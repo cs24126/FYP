@@ -1,20 +1,20 @@
 """
 Example 08: Eye-in-hand RealSense hand following with the UFACTORY xArm 6.
 
-The D435i tracks the center of the palm. The camera optical center is commanded
-to remain 200 mm above that point in robot-base Z. This demo does not load or
-depend on output from 09_eye_in_hand_calibration.py. The camera-to-TCP transform
-uses the known mount offset below. Marker-relative camera coordinates are mapped
-with the empirical quadrant sign mask [+1, -1, -1, +1] (top-left, top-right,
-bottom-left, bottom-right). RealSense intrinsics are read directly from the stream.
+The D435i tracks the center of the palm. A visual-servo Jacobian and camera-ray
+direction are measured in this script on first run and saved to
+hand_following_config.json. They are reused on later runs and do not require 09
+or depth calibration. Live RealSense depth controls the camera-to-hand spacing.
 
 Requires the MediaPipe Tasks model file. Set HAND_MODEL_PATH to its location or
 place hand_landmarker.task in the repository root.
 """
 
+import json
 import os
 import time
 from collections import deque
+from pathlib import Path
 
 try:
     import cv2
@@ -46,27 +46,32 @@ SLOWDOWN_MARGIN_MM = 50.0
 MIN_DEPTH_M = 0.10
 MAX_DEPTH_M = 2.0
 DEPTH_PATCH_RADIUS = 4
+PIXEL_DEADZONE_PX = 4.0
 TARGET_DEADZONE_MM = 4.0
+LATERAL_GAIN = 0.45
+VERTICAL_GAIN = 0.45
 MAX_SERVO_UPDATE_DT_S = 0.05
 MIN_SERVO_UPDATE_DT_S = 0.01
 STABLE_FRAMES = 5
-STABILITY_RADIUS_MM = 40.0
-HAND_JUMP_REJECT_MM = 100.0
+INITIAL_STABILITY_PIXELS = 12.0
+INITIAL_STABILITY_DEPTH_M = 0.06
 HAND_LOSS_TIMEOUT_S = 0.5
-
-# Empirical lateral correction for the observed quadrant-dependent image
-# response. Order: top-left, top-right, bottom-left, bottom-right.
-QUADRANT_SIGN_MASK = {
-    "top_left": 1.0,
-    "top_right": -1.0,
-    "bottom_left": -1.0,
-    "bottom_right": 1.0,
-}
-QUADRANT_SWITCH_MARGIN_PX = 12.0
 
 # Camera optical-center position in the configured robot TCP frame.
 # Based on the supplied mount offset: x=50 mm, z=100 mm from the TCP.
 T_TCP_CAM_MM = np.array([50.0, 0.0, 100.0], dtype=float)
+
+HAND_FOLLOWING_CONFIG = Path(__file__).with_name("hand_following_config.json")
+CALIBRATION_STEP_MM = 8.0
+CALIBRATION_SPEED_MM_S = 10.0
+CALIBRATION_ACCEL_MM_S2 = 100.0
+CALIBRATION_OBSERVATION_COUNT = 7
+CALIBRATION_MAX_FRAMES = 120
+CALIBRATION_PIXEL_SPREAD_MAX = 4.0
+CALIBRATION_DEPTH_SPREAD_MAX_M = 0.03
+CALIBRATION_MAX_MARKER_DRIFT_PX = 20.0
+CALIBRATION_MIN_SINGULAR_VALUE = 0.03
+CALIBRATION_MAX_CONDITION_NUMBER = 40.0
 
 COLOR_WIDTH = 640
 COLOR_HEIGHT = 480
@@ -203,49 +208,170 @@ def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
     return rz @ ry @ rx
 
 
-def quadrant_sign_for_pixel(pixel, image_center, previous_sign=None):
-    """Return quadrant mask sign, with a small hysteresis band near image axes."""
-    dx = float(pixel[0]) - float(image_center[0])
-    dy = float(pixel[1]) - float(image_center[1])
-    if (previous_sign is not None and
-            (abs(dx) < QUADRANT_SWITCH_MARGIN_PX or
-             abs(dy) < QUADRANT_SWITCH_MARGIN_PX)):
-        return previous_sign
-    if dy < 0:
-        return QUADRANT_SIGN_MASK["top_left" if dx < 0 else "top_right"]
-    return QUADRANT_SIGN_MASK["bottom_left" if dx < 0 else "bottom_right"]
-
-
-def camera_point_to_base(camera_point_m, tcp_pose, translation_tcp_cam_mm,
-                         quadrant_sign):
-    """Map the hand point into base mm with a quadrant-specific X/Y correction.
-
-    p_camera_center_base = t_base_tcp + R_base_tcp @ t_tcp_cam
-    p_hand_base = p_camera_center_base
-        + quadrant_sign * [-x_camera, -y_camera, 0]
-        + [0, 0, -z_camera]
-    """
-    camera_point_mm = np.asarray(camera_point_m, dtype=float) * 1000.0
+def camera_center_in_base(tcp_pose, translation_tcp_cam_mm):
+    """Return camera optical-center XYZ in robot-base mm."""
     rotation_base_tcp = rpy_to_matrix(*tcp_pose[3:6])
     camera_center_base = (
         rotation_base_tcp @ translation_tcp_cam_mm
         + np.asarray(tcp_pose[:3], dtype=float)
     )
-    camera_offset_base = np.array([
-        quadrant_sign * -camera_point_mm[0],
-        quadrant_sign * -camera_point_mm[1],
-        -camera_point_mm[2],
-    ])
-    point_base = camera_center_base + camera_offset_base
-    return point_base, rotation_base_tcp
+    return camera_center_base, rotation_base_tcp
 
 
-def camera_goal_to_tcp_goal(camera_goal_base, tcp_pose, rotation_base_tcp,
-                            translation_tcp_cam_mm):
-    """Find the TCP XYZ that places the camera optical center at a base target."""
-    camera_offset_base = rotation_base_tcp @ translation_tcp_cam_mm
-    tcp_xyz = np.asarray(camera_goal_base, dtype=float) - camera_offset_base
-    return np.concatenate((tcp_xyz, np.asarray(tcp_pose[3:6], dtype=float)))
+def validate_lateral_jacobian(jacobian):
+    """Reject an unusable or nearly singular pixel-to-base-motion mapping."""
+    matrix = np.asarray(jacobian, dtype=float)
+    if matrix.shape != (2, 2) or not np.all(np.isfinite(matrix)):
+        raise ValueError("Lateral Jacobian must be a finite 2x2 matrix")
+    singular_values = np.linalg.svd(matrix, compute_uv=False)
+    if singular_values[-1] < CALIBRATION_MIN_SINGULAR_VALUE:
+        raise ValueError("Lateral calibration has insufficient response on an axis")
+    condition = singular_values[0] / singular_values[-1]
+    if condition > CALIBRATION_MAX_CONDITION_NUMBER:
+        raise ValueError(
+            f"Lateral calibration is ill-conditioned (condition {condition:.1f})"
+        )
+    return matrix
+
+
+def estimate_pixel_jacobian(pixel_deltas, robot_xy_deltas):
+    """Estimate d(pixel x,y)/d(robot base X,Y), in pixels per millimeter."""
+    pixel_deltas = np.asarray(pixel_deltas, dtype=float)
+    robot_xy_deltas = np.asarray(robot_xy_deltas, dtype=float)
+    if pixel_deltas.shape != (2, 2) or robot_xy_deltas.shape != (2, 2):
+        raise ValueError("Calibration deltas must both be 2x2")
+    if not np.all(np.isfinite(pixel_deltas)) or not np.all(np.isfinite(robot_xy_deltas)):
+        raise ValueError("Calibration deltas contain non-finite values")
+    if abs(float(np.linalg.det(robot_xy_deltas))) < 1e-4:
+        raise ValueError("Robot did not produce two independent XY calibration moves")
+    jacobian = pixel_deltas @ np.linalg.inv(robot_xy_deltas)
+    return validate_lateral_jacobian(jacobian)
+
+
+def estimate_camera_ray_base(robot_xyz_deltas, depth_difference_mm):
+    """Estimate the camera-to-hand viewing direction in robot-base coordinates."""
+    robot_xyz_deltas = np.asarray(robot_xyz_deltas, dtype=float)
+    depth_difference_mm = np.asarray(depth_difference_mm, dtype=float).reshape(-1)
+    if robot_xyz_deltas.shape != (3, 3) or depth_difference_mm.shape != (3,):
+        raise ValueError("Camera-ray calibration requires three independent XYZ probes")
+    if (not np.all(np.isfinite(robot_xyz_deltas)) or
+            not np.all(np.isfinite(depth_difference_mm))):
+        raise ValueError("Camera-ray calibration contains non-finite values")
+    if abs(float(np.linalg.det(robot_xyz_deltas))) < 1e-4:
+        raise ValueError("Robot probes did not span three independent axes")
+
+    depth_gradient = depth_difference_mm @ np.linalg.inv(robot_xyz_deltas)
+    camera_ray_base = -depth_gradient
+    ray_norm = float(np.linalg.norm(camera_ray_base))
+    if not 0.5 <= ray_norm <= 1.5:
+        raise ValueError(
+            f"Measured camera ray is not reliable (norm {ray_norm:.2f}); "
+            "check the hand stayed still and retry."
+        )
+    camera_ray_base /= ray_norm
+    if camera_ray_base[2] > -0.5:
+        raise ValueError(
+            "Camera optical axis does not point sufficiently down toward the "
+            "hand for this vertical-following setup."
+        )
+    return camera_ray_base
+
+
+def lateral_servo_correction(jacobian_ref, reference_depth_m,
+                             current_depth_m, pixel_error):
+    """Return damped base-XY correction for a camera pixel error."""
+    if current_depth_m <= 0 or reference_depth_m <= 0:
+        raise ValueError("Depth must be positive to scale the visual-servo Jacobian")
+    jacobian = np.asarray(jacobian_ref, dtype=float) * (
+        float(reference_depth_m) / float(current_depth_m)
+    )
+    jacobian = validate_lateral_jacobian(jacobian)
+    error = np.asarray(pixel_error, dtype=float).reshape(2)
+    damping = max(0.02, 0.05 * float(np.linalg.svd(jacobian, compute_uv=False)[0]))
+    correction = -LATERAL_GAIN * np.linalg.solve(
+        jacobian.T @ jacobian + damping ** 2 * np.eye(2),
+        jacobian.T @ error,
+    )
+    return correction
+
+
+def camera_intrinsics_record(intrinsics):
+    """Small profile signature used to reject stale saved Jacobians."""
+    return {
+        "fx": float(intrinsics.fx),
+        "fy": float(intrinsics.fy),
+        "ppx": float(intrinsics.ppx),
+        "ppy": float(intrinsics.ppy),
+        "model": str(intrinsics.model),
+    }
+
+
+def save_lateral_calibration(path, jacobian, camera_ray_base,
+                             reference_depth_m, intrinsics, width, height,
+                             tcp_pose):
+    record = {
+        "schema_version": 1,
+        "created_unix": time.time(),
+        "camera_resolution": [int(width), int(height)],
+        "camera_intrinsics": camera_intrinsics_record(intrinsics),
+        "tcp_rpy_deg": [float(value) for value in tcp_pose[3:6]],
+        "reference_depth_m": float(reference_depth_m),
+        "pixel_jacobian_px_per_mm": validate_lateral_jacobian(jacobian).tolist(),
+        "camera_ray_base": (
+            np.asarray(camera_ray_base, dtype=float).reshape(3).tolist()
+        ),
+    }
+    temporary_path = path.with_suffix(path.suffix + ".tmp")
+    temporary_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
+    temporary_path.replace(path)
+
+
+def load_lateral_calibration(path, intrinsics, width, height, tcp_pose):
+    """Load a saved Jacobian only when camera profile and TCP orientation match."""
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Cannot read saved hand-following config: {exc}") from exc
+    if record.get("schema_version") != 1:
+        raise ValueError("Unsupported hand-following config schema")
+    if record.get("camera_resolution") != [int(width), int(height)]:
+        raise ValueError("Camera resolution differs from the saved Jacobian")
+
+    saved_intrinsics = record.get("camera_intrinsics", {})
+    live_intrinsics = camera_intrinsics_record(intrinsics)
+    if saved_intrinsics.get("model") != live_intrinsics["model"]:
+        raise ValueError("Camera distortion model differs from saved config")
+    for field in ("fx", "fy", "ppx", "ppy"):
+        if field not in saved_intrinsics:
+            raise ValueError(f"Saved camera config is missing {field}")
+        if abs(float(saved_intrinsics[field]) - live_intrinsics[field]) > 2.0:
+            raise ValueError(f"Live camera {field} differs from saved config")
+
+    saved_rpy = np.asarray(record.get("tcp_rpy_deg"), dtype=float)
+    if saved_rpy.shape != (3,) or not np.all(np.isfinite(saved_rpy)):
+        raise ValueError("Saved config has invalid TCP orientation")
+    live_rpy = np.asarray(tcp_pose[3:6], dtype=float)
+    angle_delta = (live_rpy - saved_rpy + 180.0) % 360.0 - 180.0
+    if np.max(np.abs(angle_delta)) > 2.0:
+        raise ValueError("TCP orientation differs from the saved lateral calibration")
+
+    camera_ray_base = np.asarray(record.get("camera_ray_base"), dtype=float)
+    if camera_ray_base.shape != (3,) or not np.all(np.isfinite(camera_ray_base)):
+        raise ValueError("Saved config has invalid camera ray")
+    ray_norm = float(np.linalg.norm(camera_ray_base))
+    if not 0.8 <= ray_norm <= 1.2:
+        raise ValueError("Saved camera ray is not a unit direction")
+    camera_ray_base /= ray_norm
+
+    reference_depth = float(record.get("reference_depth_m", 0.0))
+    if not MIN_DEPTH_M <= reference_depth <= MAX_DEPTH_M:
+        raise ValueError("Saved calibration reference depth is invalid")
+    jacobian = validate_lateral_jacobian(
+        record.get("pixel_jacobian_px_per_mm")
+    )
+    return jacobian, reference_depth, camera_ray_base
 
 
 def within_workspace(point):
@@ -292,17 +418,6 @@ def robust_depth_at(depth_frame, cx, cy, width, height):
     return float(np.median(depths)) if depths else 0.0
 
 
-def deproject_pixel(intrinsics, pixel, depth_m):
-    """Convert a color pixel and aligned depth to a camera-frame point in meters."""
-    point = rs.rs2_deproject_pixel_to_point(
-        intrinsics, [int(pixel[0]), int(pixel[1])], float(depth_m)
-    )
-    result = np.asarray(point, dtype=float)
-    if result.shape != (3,) or not np.all(np.isfinite(result)):
-        raise ValueError("RealSense returned an invalid deprojected point")
-    return result
-
-
 def read_valid_tcp_pose(arm):
     code, pose = arm.get_position()
     if code != 0:
@@ -311,6 +426,222 @@ def read_valid_tcp_pose(arm):
     if pose.shape != (6,) or not np.all(np.isfinite(pose)):
         raise RuntimeError("xArm returned an invalid TCP pose")
     return pose
+
+
+def collect_stable_hand_observation(pipeline, align, tracker, window_name, label):
+    """Collect a stable median palm pixel and depth while showing the preview."""
+    observations = deque(maxlen=CALIBRATION_OBSERVATION_COUNT)
+    for _ in range(CALIBRATION_MAX_FRAMES):
+        frames = pipeline.wait_for_frames()
+        aligned = align.process(frames)
+        color_frame = aligned.get_color_frame()
+        depth_frame = aligned.get_depth_frame()
+        if not color_frame or not depth_frame:
+            continue
+
+        image = np.asanyarray(color_frame.get_data())
+        height, width = image.shape[:2]
+        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        pixel, landmarks = tracker.detect(rgb_image, time.time() * 1000.0)
+        depth_m = 0.0
+        if pixel is not None:
+            depth_m = robust_depth_at(
+                depth_frame, pixel[0], pixel[1], width, height
+            )
+            tracker.draw(image, landmarks, pixel)
+            if depth_m > 0:
+                observations.append([pixel[0], pixel[1], depth_m])
+            else:
+                observations.clear()
+        else:
+            observations.clear()
+
+        status = (
+            f"{label}: stable samples {len(observations)}/"
+            f"{CALIBRATION_OBSERVATION_COUNT}"
+        )
+        cv2.putText(
+            image, status, (12, 28), cv2.FONT_HERSHEY_SIMPLEX,
+            0.55, (0, 255, 255), 2
+        )
+        cv2.putText(
+            image, "Keep the hand still. Q/ESC cancels calibration.",
+            (12, 52), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1
+        )
+        cv2.imshow(window_name, image)
+        key = cv2.waitKey(1) & 0xFF
+        if key in (ord("q"), 27):
+            raise RuntimeError("Operator cancelled lateral calibration.")
+
+        if len(observations) == CALIBRATION_OBSERVATION_COUNT:
+            values = np.asarray(observations, dtype=float)
+            center = np.median(values, axis=0)
+            pixel_spread = np.max(np.linalg.norm(
+                values[:, :2] - center[:2], axis=1
+            ))
+            depth_spread = np.max(np.abs(values[:, 2] - center[2]))
+            if (pixel_spread <= CALIBRATION_PIXEL_SPREAD_MAX and
+                    depth_spread <= CALIBRATION_DEPTH_SPREAD_MAX_M):
+                return center[:2], float(center[2])
+
+    raise RuntimeError(
+        f"Could not get a stable hand/depth reading during {label}. "
+        "Hold the hand still, keep it visible, and retry."
+    )
+
+
+def move_calibration_pose(arm, target_pose):
+    """Make one bounded, blocking calibration move in position mode."""
+    target_pose = np.asarray(target_pose, dtype=float)
+    if target_pose.shape != (6,) or not within_workspace(target_pose):
+        raise RuntimeError(
+            f"Calibration pose {target_pose.tolist()} is outside WORKSPACE_LIMITS"
+        )
+    result = arm.set_position(
+        x=float(target_pose[0]),
+        y=float(target_pose[1]),
+        z=float(target_pose[2]),
+        roll=float(target_pose[3]),
+        pitch=float(target_pose[4]),
+        yaw=float(target_pose[5]),
+        speed=CALIBRATION_SPEED_MM_S,
+        mvacc=CALIBRATION_ACCEL_MM_S2,
+        wait=True,
+    )
+    if result != 0:
+        raise RuntimeError(f"xArm rejected calibration move (code {result})")
+    return read_valid_tcp_pose(arm)
+
+
+def calibrate_visual_servo(arm, pipeline, align, tracker, intrinsics,
+                           width, height, window_name):
+    """Measure pixel XY response and optical-ray direction with small TCP probes."""
+    mode_code = arm.set_mode(0)
+    if mode_code != 0:
+        raise RuntimeError(f"Could not enter position mode for calibration ({mode_code})")
+    state_code = arm.set_state(0)
+    if state_code != 0:
+        raise RuntimeError(f"Could not ready xArm for calibration ({state_code})")
+
+    state_code, state = arm.get_state()
+    if state_code != 0 or state in (1, 3, 4):
+        raise RuntimeError(
+            f"xArm must be stationary and ready before calibration (state {state})"
+        )
+    start_pose = read_valid_tcp_pose(arm)
+    if not within_workspace(start_pose):
+        raise RuntimeError(
+            "Current TCP pose is outside WORKSPACE_LIMITS; jog to a safe pose "
+            "with at least 8 mm of X/Y/Z clearance before calibrating."
+        )
+    for axis in range(3):
+        for direction in (-1.0, 1.0):
+            probe_pose = start_pose.copy()
+            probe_pose[axis] += direction * CALIBRATION_STEP_MM
+            if not within_workspace(probe_pose):
+                raise RuntimeError(
+                    "Calibration requires 8 mm clearance in both directions "
+                    f"along base {'XYZ'[axis]}."
+                )
+
+    print("\n[CALIBRATION] Keep one hand still and visible throughout.")
+    print("[CALIBRATION] The arm will make slow +/- 8 mm X/Y/Z probes, then return.")
+    baseline_pixel, baseline_depth = collect_stable_hand_observation(
+        pipeline, align, tracker, window_name, "Baseline"
+    )
+    pixel_columns = []
+    robot_xy_columns = []
+    robot_xyz_columns = []
+    depth_difference_columns_mm = []
+    depth_samples = [baseline_depth]
+
+    try:
+        for axis, axis_name in (
+            (0, "base X"), (1, "base Y"), (2, "base Z")
+        ):
+            measured = {}
+            for direction, direction_name in ((1.0, "positive"), (-1.0, "negative")):
+                target = start_pose.copy()
+                target[axis] += direction * CALIBRATION_STEP_MM
+                print(
+                    f"[CALIBRATION] Probing {direction_name} {axis_name} "
+                    f"({direction * CALIBRATION_STEP_MM:+.0f} mm)."
+                )
+                probe_pose = move_calibration_pose(arm, target)
+                probe_pixel, probe_depth = collect_stable_hand_observation(
+                    pipeline, align, tracker, window_name,
+                    f"{direction_name.title()} {axis_name}"
+                )
+                measured[direction] = (probe_pose, probe_pixel, probe_depth)
+
+                move_calibration_pose(arm, start_pose)
+                returned_pixel, returned_depth = collect_stable_hand_observation(
+                    pipeline, align, tracker, window_name, "Return verification"
+                )
+                marker_drift = float(np.linalg.norm(
+                    returned_pixel - baseline_pixel
+                ))
+                depth_drift = abs(returned_depth - baseline_depth)
+                if (marker_drift > CALIBRATION_MAX_MARKER_DRIFT_PX or
+                        depth_drift > CALIBRATION_DEPTH_SPREAD_MAX_M):
+                    raise RuntimeError(
+                        "The hand moved during calibration; pixel/depth did not "
+                        "return to baseline. Calibration was not saved."
+                    )
+                depth_samples.extend((probe_depth, returned_depth))
+
+            positive_pose, positive_pixel, _ = measured[1.0]
+            positive_depth = measured[1.0][2]
+            negative_pose, negative_pixel, negative_depth = measured[-1.0]
+            robot_xyz_delta = positive_pose[:3] - negative_pose[:3]
+            robot_xyz_columns.append(robot_xyz_delta)
+            depth_difference_columns_mm.append(
+                (positive_depth - negative_depth) * 1000.0
+            )
+            if axis < 2:
+                pixel_columns.append(positive_pixel - negative_pixel)
+                robot_xy_columns.append(robot_xyz_delta[:2])
+
+        jacobian = estimate_pixel_jacobian(
+            np.column_stack(pixel_columns),
+            np.column_stack(robot_xy_columns),
+        )
+        robot_xyz_deltas = np.column_stack(robot_xyz_columns)
+        camera_ray_base = estimate_camera_ray_base(
+            robot_xyz_deltas, depth_difference_columns_mm
+        )
+        reference_depth = float(np.median(depth_samples))
+        save_lateral_calibration(
+            HAND_FOLLOWING_CONFIG,
+            jacobian,
+            camera_ray_base,
+            reference_depth,
+            intrinsics,
+            width,
+            height,
+            start_pose,
+        )
+        print("[CALIBRATION] Pixel Jacobian (px/mm):")
+        print(np.array2string(jacobian, precision=4, suppress_small=True))
+        print(
+            "[CALIBRATION] Camera ray in base frame: "
+            f"{np.round(camera_ray_base, 4).tolist()}"
+        )
+        print(
+            f"[CALIBRATION] Reference depth: {reference_depth:.3f} m; "
+            f"saved to {HAND_FOLLOWING_CONFIG.name}"
+        )
+        return jacobian, reference_depth, camera_ray_base
+    except Exception:
+        # If an observation or command fails mid-probe, make a best-effort
+        # blocking return to the exact starting pose before unwinding.
+        try:
+            current_pose = read_valid_tcp_pose(arm)
+            if np.linalg.norm(current_pose[:3] - start_pose[:3]) > 1.0:
+                move_calibration_pose(arm, start_pose)
+        except Exception as return_exc:
+            print(f"[SAFETY WARNING] Could not return to calibration start: {return_exc}")
+        raise
 
 
 def arm_for_tracking():
@@ -351,7 +682,6 @@ def main():
         "[MOUNT] Using camera-to-TCP offset "
         f"T_TCP_CAM={translation_tcp_cam.tolist()} mm."
     )
-    print("[MOUNT] Applying the lateral quadrant sign mask [+1, -1, -1, +1].")
 
     try:
         tracker = TasksHandTracker()
@@ -379,6 +709,7 @@ def main():
             rs.stream.color
         ).as_video_stream_profile()
         intrinsics = color_profile.get_intrinsics()
+        cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
         arm = arm_for_tracking()
         version_result = arm.get_version()
         if isinstance(version_result, tuple) and version_result[0] != 0:
@@ -402,15 +733,87 @@ def main():
                 "this demo will not release or change a payload."
             )
 
+        starting_pose = read_valid_tcp_pose(arm)
+        if not within_workspace(starting_pose):
+            raise RuntimeError(
+                "Current TCP pose is outside WORKSPACE_LIMITS; move the arm "
+                "to a safe in-workspace pose before starting."
+            )
+
+        lateral_calibration = None
+        try:
+            lateral_calibration = load_lateral_calibration(
+                HAND_FOLLOWING_CONFIG,
+                intrinsics,
+                COLOR_WIDTH,
+                COLOR_HEIGHT,
+                starting_pose,
+            )
+        except Exception as exc:
+            print(
+                f"[INFO] No usable saved visual-servo calibration "
+                f"({exc})."
+            )
+
+        if lateral_calibration is not None:
+            print(
+                f"[CALIBRATION] Loaded pixel Jacobian from "
+                f"{HAND_FOLLOWING_CONFIG.name}; no probe motion needed."
+            )
+            try:
+                choice = input(
+                    "Press Enter to use it, type R to recalibrate, or X to abort: "
+                ).strip().upper()
+            except EOFError:
+                choice = "X"
+            if choice == "X":
+                print("[INFO] Operator aborted.")
+                return
+            if choice == "R":
+                lateral_calibration = None
+
+        if lateral_calibration is None:
+            print("\n[CALIBRATION SAFETY CHECK]")
+            print("- Keep the hand/marker still, visible, and at the intended working distance.")
+            print("- The xArm will make slow, blocking +/- 8 mm base-X/Y/Z probes.")
+            print("- Each probe is workspace-checked and the arm returns to its start pose.")
+            print("- Keep the motion area clear; press q/ESC in the preview to cancel.")
+            try:
+                choice = input(
+                    f"Type CALIBRATE to measure and save "
+                    f"{HAND_FOLLOWING_CONFIG.name}, or anything else to abort: "
+                ).strip().upper()
+            except EOFError:
+                choice = ""
+            if choice != "CALIBRATE":
+                print("[INFO] Lateral calibration not run; exiting without following.")
+                return
+            lateral_calibration = calibrate_visual_servo(
+                arm,
+                pipeline,
+                align,
+                tracker,
+                intrinsics,
+                COLOR_WIDTH,
+                COLOR_HEIGHT,
+                window_name,
+            )
+
+        jacobian_ref, reference_depth_m, camera_ray_base = lateral_calibration
         print("\n[SAFETY CHECK]")
         print("- The 200 mm offset is vertical robot-base Z, from hand to camera center.")
-        print("- Lateral marker correction uses [+1, -1, -1, +1] by image quadrant.")
+        print("- Lateral servo uses the saved, measured pixel-to-TCP Jacobian.")
+        print(
+            "- Vertical correction uses the measured camera-ray direction "
+            f"{np.round(camera_ray_base, 3).tolist()}."
+        )
         print("- Update the mount constants in this file if the physical setup differs.")
         print("- RealSense depth and color intrinsics come from the live camera stream.")
         print("- Targets outside WORKSPACE_LIMITS are rejected, never clamped.")
         print("- Hand loss for 0.5 s stops the follow loop; restart to resume.")
         print("- The vacuum is verified off and will not be actuated by this demo.")
         print("- Close-range D435i depth can be unreliable; invalid depth means no motion.")
+        print(f"- Calibration reference depth: {reference_depth_m:.3f} m.")
         print("- Keep the workspace clear.")
         print("Type FOLLOW to arm continuous hand-following, or anything else to abort.")
         try:
@@ -425,12 +828,6 @@ def main():
             raise RuntimeError(
                 "This xArm SDK does not expose set_servo_cartesian; "
                 "continuous following is unavailable."
-            )
-        starting_pose = read_valid_tcp_pose(arm)
-        if not within_workspace(starting_pose):
-            raise RuntimeError(
-                "Current TCP pose is outside WORKSPACE_LIMITS; move the arm "
-                "to a safe in-workspace pose before starting."
             )
         mode_code = arm.set_mode(1)
         if mode_code != 0:
@@ -451,7 +848,6 @@ def main():
         follow_started = False
         loss_started_at = None
         last_servo_command_at = time.monotonic()
-        last_quadrant_sign = None
 
         while True:
             frames = pipeline.wait_for_frames()
@@ -476,10 +872,9 @@ def main():
 
             status = "Show palm to camera"
             depth_m = 0.0
-            servo_target = None
             servo_speed = FOLLOW_TCP_SPEED
             marker_offset_debug = "Marker offset px: not detected"
-            tcp_error_debug = "TCP goal error mm: --"
+            tcp_error_debug = "TCP correction mm: --"
 
             state_code, arm_state = arm.get_state()
             if state_code != 0:
@@ -489,8 +884,6 @@ def main():
                     f"xArm is paused/stopping (state {arm_state}); "
                     "clear the controller condition and restart."
                 )
-            # Servo mode is deliberately updated while the arm is moving.
-            # Each image is transformed with the latest measured TCP pose.
             tcp_pose = read_valid_tcp_pose(arm)
             if not within_workspace(tcp_pose):
                 raise RuntimeError(
@@ -500,110 +893,111 @@ def main():
 
             if pixel is not None:
                 tracker.draw(color_image, landmarks, pixel)
-                quadrant_sign = quadrant_sign_for_pixel(
-                    pixel, image_center, last_quadrant_sign
-                )
-                quadrant_changed = (
-                    last_quadrant_sign is not None
-                    and quadrant_sign != last_quadrant_sign
-                )
-                if quadrant_changed:
-                    hand_samples.clear()
-                last_quadrant_sign = quadrant_sign
+                marker_error_px = np.asarray([
+                    float(pixel[0]) - float(intrinsics.ppx),
+                    float(pixel[1]) - float(intrinsics.ppy),
+                ])
                 marker_offset_debug = (
-                    f"Marker offset px: dx={pixel[0] - image_center[0]}, "
-                    f"dy={pixel[1] - image_center[1]}, q={quadrant_sign:+.0f}"
+                    f"Marker error px: dx={marker_error_px[0]:.0f}, "
+                    f"dy={marker_error_px[1]:.0f}"
                 )
                 depth_m = robust_depth_at(
                     depth_frame, pixel[0], pixel[1], width, height
                 )
                 if depth_m > 0:
                     loss_started_at = None
-                    camera_point_m = deproject_pixel(
-                        intrinsics, pixel, depth_m
-                    )
-                    hand_base, rotation_base_tcp = camera_point_to_base(
-                        camera_point_m,
-                        tcp_pose,
-                        translation_tcp_cam,
-                        quadrant_sign,
+                    observation = np.array(
+                        [pixel[0], pixel[1], depth_m], dtype=float
                     )
 
-                    if hand_samples:
-                        previous_center = np.median(
-                            np.asarray(hand_samples), axis=0
+                    if hand_samples and not follow_started:
+                        previous = np.median(np.asarray(hand_samples), axis=0)
+                        pixel_jump = np.linalg.norm(
+                            observation[:2] - previous[:2]
                         )
-                        jump_limit = (
-                            STABILITY_RADIUS_MM
-                            if not follow_started
-                            else HAND_JUMP_REJECT_MM
-                        )
-                        if np.linalg.norm(hand_base - previous_center) > jump_limit:
+                        depth_jump = abs(observation[2] - previous[2])
+                        if (pixel_jump > INITIAL_STABILITY_PIXELS or
+                                depth_jump > INITIAL_STABILITY_DEPTH_M):
                             hand_samples.clear()
-                            status = "Hand position jump; reacquiring stable palm"
-                    hand_samples.append(hand_base)
+                    hand_samples.append(observation)
 
                     if len(hand_samples) < STABLE_FRAMES:
-                        prefix = "Quadrant changed; " if quadrant_changed else ""
                         status = (
-                            f"{prefix}stabilizing hand: "
-                            f"{len(hand_samples)}/{STABLE_FRAMES}"
+                            f"Stabilizing hand: {len(hand_samples)}/"
+                            f"{STABLE_FRAMES}"
                         )
                     else:
                         follow_started = True
-                        filtered_hand = np.median(
+                        filtered = np.median(
                             np.asarray(hand_samples), axis=0
                         )
-                        target_camera_base = filtered_hand + np.array(
-                            [0.0, 0.0, HAND_HEIGHT_ABOVE_MM]
+                        filtered_error = np.array([
+                            filtered[0] - intrinsics.ppx,
+                            filtered[1] - intrinsics.ppy,
+                        ], dtype=float)
+                        filtered_error[
+                            np.abs(filtered_error) < PIXEL_DEADZONE_PX
+                        ] = 0.0
+
+                        lateral_delta = lateral_servo_correction(
+                            jacobian_ref,
+                            reference_depth_m,
+                            float(filtered[2]),
+                            filtered_error,
                         )
-                        tcp_goal = camera_goal_to_tcp_goal(
-                            target_camera_base,
-                            tcp_pose,
-                            rotation_base_tcp,
-                            translation_tcp_cam,
+                        vertical_error = (
+                            HAND_HEIGHT_ABOVE_MM
+                            + camera_ray_base[2] * float(filtered[2]) * 1000.0
                         )
-                        tcp_error = tcp_goal[:3] - tcp_pose[:3]
+                        if abs(vertical_error) < TARGET_DEADZONE_MM:
+                            vertical_error = 0.0
+                        else:
+                            vertical_error *= VERTICAL_GAIN
+
+                        desired_delta = np.array([
+                            lateral_delta[0],
+                            lateral_delta[1],
+                            vertical_error,
+                        ])
+                        tcp_goal = tcp_pose.copy()
+                        tcp_goal[:3] += desired_delta
+                        camera_center_base, rotation_base_tcp = camera_center_in_base(
+                            tcp_pose, translation_tcp_cam
+                        )
+                        camera_goal = camera_center_base + desired_delta
                         tcp_error_debug = (
-                            "TCP goal error mm: "
-                            f"{np.round(tcp_error).astype(int).tolist()}"
+                            "TCP correction mm: "
+                            f"{np.round(desired_delta).astype(int).tolist()}"
                         )
                         status = (
-                            "Palm base "
-                            f"{np.round(filtered_hand).astype(int).tolist()} mm; "
-                            f"camera goal {np.round(target_camera_base).astype(int).tolist()} mm"
+                            f"Visual servo | depth {filtered[2]:.3f} m | "
+                            f"camera height target {HAND_HEIGHT_ABOVE_MM:.0f} mm"
                         )
 
-                        if not within_workspace(target_camera_base):
+                        if not within_workspace(camera_goal):
                             status = "Camera target outside workspace; holding"
                         elif not within_workspace(tcp_goal):
                             status = "TCP target outside workspace; holding"
+                        elif np.linalg.norm(desired_delta) <= TARGET_DEADZONE_MM:
+                            status = "At target"
                         else:
-                            goal_distance = float(np.linalg.norm(
-                                tcp_goal[:3] - tcp_pose[:3]
-                            ))
-                            if goal_distance <= TARGET_DEADZONE_MM:
-                                status = "At target"
+                            servo_speed = speed_for_target(tcp_goal[:3])
+                            elapsed = time.monotonic() - last_servo_command_at
+                            update_dt = min(
+                                max(elapsed, MIN_SERVO_UPDATE_DT_S),
+                                MAX_SERVO_UPDATE_DT_S,
+                            )
+                            max_step = servo_speed * update_dt
+                            command_xyz = limit_target_step(
+                                tcp_pose[:3], tcp_goal[:3], max_step
+                            )
+                            if within_workspace(command_xyz):
+                                servo_target = np.concatenate(
+                                    (command_xyz, tcp_pose[3:6])
+                                )
+                                status += f" | streaming {servo_speed:.0f} mm/s"
                             else:
-                                servo_speed = speed_for_target(tcp_goal[:3])
-                                elapsed = time.monotonic() - last_servo_command_at
-                                update_dt = min(
-                                    max(elapsed, MIN_SERVO_UPDATE_DT_S),
-                                    MAX_SERVO_UPDATE_DT_S,
-                                )
-                                max_step = servo_speed * update_dt
-                                command_xyz = limit_target_step(
-                                    tcp_pose[:3], tcp_goal[:3], max_step
-                                )
-                                if within_workspace(command_xyz):
-                                    servo_target = np.concatenate(
-                                        (command_xyz, tcp_pose[3:6])
-                                    )
-                                    status += (
-                                        f" | streaming {servo_speed:.0f} mm/s"
-                                    )
-                                else:
-                                    status = "Limited TCP step outside workspace; holding"
+                                status = "Limited TCP step outside workspace; holding"
                 else:
                     status = "Palm depth invalid; holding current pose"
                     if follow_started and loss_started_at is None:
@@ -625,8 +1019,6 @@ def main():
                         print(f"[WARNING] Could not pause xArm after hand loss: {exc}")
                     break
 
-            # Stream a fresh setpoint every camera frame. If no safe target was
-            # computed, servo_target remains the measured pose to hold position.
             result = arm.set_servo_cartesian(
                 servo_target.tolist(),
                 speed=servo_speed,

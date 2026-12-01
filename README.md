@@ -2,7 +2,7 @@
 
 A collection of runnable Python tutorials for the **UFACTORY xArm 6** manipulator and the **Intel RealSense D435** depth camera. The examples cover joint and Cartesian motion, vacuum suction control, pick-and-place, depth measurement, eye-in-hand calibration, vision-guided grasping, and real-time hand following.
 
-Most robot demos fall back to a built-in mock simulator when the robot is unreachable. The eye-in-hand calibration script requires a real xArm and camera.
+Most robot demos fall back to a built-in mock simulator when the robot is unreachable. `09` and `08`'s first-run visual-servo calibration require a real xArm; `08` also requires the D435i and a stationary visible hand during its small probe moves.
 
 ## Features
 
@@ -62,11 +62,13 @@ $env:USE_LIVE_CAMERA = "0"
 python 07_vision_guided_pick_and_place.py
 ```
 
-For real-arm vision demos, calibrate the camera first:
+For `07`, calibrate the camera-to-TCP transform first:
 
 ```powershell
 python 09_eye_in_hand_calibration.py
 ```
+
+`08` does not use `09`. On its first run, follow the prompt to measure and save a local visual-servo configuration; later runs reuse `hand_following_config.json`.
 
 To force the mock simulator without attempting a hardware connection, set:
 
@@ -170,13 +172,13 @@ P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
 P_base = R_base_tcp * P_tcp + T_base_tcp
 ```
 
-`09_eye_in_hand_calibration.py` estimates `R_TCP_CAM` and `T_TCP_CAM` from a stationary checkerboard and varied robot TCP poses, then saves them to `camera_calibration.json`. `07` requires that confirmed calibration. `08` is independent of `09` and uses the camera-to-TCP constants in `08_hand_following.py` (default translation `[50, 0, 100]` mm and aligned camera/TCP axes); update those constants if the actual mount differs.
+`09_eye_in_hand_calibration.py` estimates `R_TCP_CAM` and `T_TCP_CAM` from a stationary checkerboard and varied robot TCP poses, then saves them to `camera_calibration.json`. `07` requires that confirmed calibration. `08` is independent of `09`: it measures its own pixel-to-motion Jacobian and camera viewing ray, then saves them to `hand_following_config.json`. It also uses the known camera mount translation `[50, 0, 100]` mm from `08_hand_following.py`.
 
 Recommended checkerboard: **9 x 6 inner corners**, with **25 mm square sides**. The printed board is 10 x 7 squares, about 250 x 175 mm overall. Measure the actual square side accurately. Fix the board to the table/base, keep it stationary, and capture at least 10 poses, preferably 15-20, with varied TCP rotations. The prompt recommends starting about 0.4-0.7 m from the camera; also move the board across the image, including off-center areas.
 
 Run `09`, manually jog the arm to each pose, press `C` to capture, and press `Q` to solve. Use `R` if the highlighted board-origin corner needs its ordering reversed to match the physical marked corner. The script reports a fixed-board consistency RMS and only marks the result confirmed after the explicit `CONFIRM` prompt and an acceptable RMS.
 
-The RealSense D435i provides live stream intrinsics and depth; no separate depth calibration is needed by `08`. The script aligns depth to color and uses `rs2_deproject_pixel_to_point()` with the live color intrinsics. Do not add a separate FOV scaling factor. `06` compares its live color-stream intrinsics with the saved file but continues using live sensor intrinsics; `07` uses the saved camera-to-TCP transform.
+The RealSense D435i provides live stream intrinsics and depth; no separate depth calibration is needed by `08`. `06` aligns depth to color and uses `rs2_deproject_pixel_to_point()` with live color intrinsics. Do not add a separate FOV scaling factor. `06` compares its live color-stream intrinsics with the saved file but continues using live sensor intrinsics; `07` uses the saved camera-to-TCP transform.
 
 `TOOL_OFFSET_XY` separately compensates for a suction nozzle that is offset from the TCP.
 
@@ -188,15 +190,18 @@ By default, `07` streams the D435, detects a square, and shows combined RGB + de
 
 - Uses the MediaPipe Tasks `HandLandmarker` API
 - Detects the palm center in the color image
-- Reads the median depth around the palm
-- Deprojects the pixel to a 3D camera point
-- Transforms the point to robot base coordinates using the current TCP pose
-- Moves the camera optical center to stay 200 mm above the palm in robot-base Z
+- Reads the median live depth around the palm
+- Uses live D435i color intrinsics; no depth-calibration file is needed
+- Measures how marker pixels respond to small base-X/base-Y TCP movements, and how depth changes with base-X/Y/Z movements
+- Uses the measured pixel-to-motion Jacobian for continuous lateral visual servoing
+- Uses the measured camera-ray direction and live depth to maintain 200 mm of base-Z separation from the palm
 
 Behavior:
 
 - Waits for five stable detections, then follows at a **200 mm camera-center-to-palm vertical offset**
-- Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm and applies the empirical lateral quadrant mask `[+1, -1, -1, +1]` (top-left, top-right, bottom-left, bottom-right); depth remains `-z`
+- On first run, requires the operator to type `CALIBRATE`; the arm makes slow, workspace-checked **±8 mm X/Y/Z probes** while the hand remains still
+- Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
+- Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
 - Speed is halved when the target is within **50 mm** of any workspace limit
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
@@ -219,7 +224,7 @@ $env:HAND_MODEL_PATH = "C:\path\to\hand_landmarker.task"
 python 08_hand_following.py
 ```
 
-`08` does not require `09` or `camera_calibration.json`; it uses live D435i intrinsics/depth and the mount constants described above. It still requires the Tasks model file above. The preview marks the palm center and camera principal point. The D435i may produce invalid depth near 200 mm; invalid or missing depth never generates a new motion target.
+`08` does not require `09` or `camera_calibration.json`; it uses live D435i intrinsics/depth, plus the saved in-file-demo Jacobian described above. It still requires the Tasks model file. The preview shows marker pixel error and TCP correction. Invalid or missing depth never generates a new motion target.
 
 ## Safety
 
@@ -228,7 +233,7 @@ python 08_hand_following.py
 - Verify all Cartesian targets with `is_within_limits()` before sending them.
 - Never descend below `z_min = 60 mm`.
 - Keep `wait=True` on discrete motion commands so the script does not queue commands faster than the robot can execute them.
-- Verify the camera-to-robot calibration before running vision-guided or hand-following demos.
+- Verify the applicable camera mapping before running vision-guided or hand-following demos (`07` uses `09`; `08` uses its saved `hand_following_config.json`).
 
 ## Troubleshooting
 
@@ -236,7 +241,7 @@ python 08_hand_following.py
 | :--- | :--- |
 | Robot not found | `ping 192.168.1.185`, confirm the PC is on `192.168.1.0/24`, check `XARM_IP` |
 | `08` refuses motion in mock mode | Set `USE_MOCK = False` and verify the xArm connection; `08` intentionally never moves the mock arm |
-| `08` detects a hand but does not command motion | Check the overlay status, target workspace limits, live depth validity, and the in-file mount offset/orientation |
+| `08` detects a hand but does not command motion | Check the overlay status, saved `hand_following_config.json`, target workspace limits, and live depth validity |
 | RealSense not detected | Use a USB 3.0 port and test the camera in Intel RealSense Viewer |
 | MediaPipe import error | Run `pip install -r requirements.txt` |
 | `module 'mediapipe' has no attribute 'solutions'` | Not used by `08`; it uses `mediapipe.tasks`. Download `hand_landmarker.task` and set `HAND_MODEL_PATH` |
