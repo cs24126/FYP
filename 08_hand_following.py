@@ -42,9 +42,9 @@ SLOWDOWN_MARGIN_MM = 50.0
 MIN_DEPTH_M = 0.18
 MAX_DEPTH_M = 2.0
 DEPTH_PATCH_RADIUS = 4
-TARGET_DEADZONE_MM = 8.0
-MAX_COMMAND_STEP_MM = 20.0
-MIN_COMMAND_INTERVAL_S = 0.25
+TARGET_DEADZONE_MM = 4.0
+MAX_SERVO_UPDATE_DT_S = 0.05
+MIN_SERVO_UPDATE_DT_S = 0.01
 STABLE_FRAMES = 5
 STABILITY_RADIUS_MM = 40.0
 HAND_JUMP_REJECT_MM = 100.0
@@ -220,13 +220,13 @@ def within_workspace(point):
     )
 
 
-def limit_target_step(current_xyz, goal_xyz):
-    """Bound each Cartesian target change to avoid jumps after bad detections."""
+def limit_target_step(current_xyz, goal_xyz, max_step_mm):
+    """Bound a streamed Cartesian target by the allowed distance per update."""
     current = np.asarray(current_xyz, dtype=float)
     delta = np.asarray(goal_xyz, dtype=float) - current
     distance = float(np.linalg.norm(delta))
-    if distance > MAX_COMMAND_STEP_MM:
-        delta *= MAX_COMMAND_STEP_MM / distance
+    if distance > max_step_mm:
+        delta *= max_step_mm / distance
     return current + delta
 
 
@@ -384,16 +384,36 @@ def main():
             print("[INFO] Operator did not arm following; exiting without motion.")
             return
 
+        if not hasattr(arm, "set_servo_cartesian"):
+            raise RuntimeError(
+                "This xArm SDK does not expose set_servo_cartesian; "
+                "continuous following is unavailable."
+            )
+        starting_pose = read_valid_tcp_pose(arm)
+        if not within_workspace(starting_pose):
+            raise RuntimeError(
+                "Current TCP pose is outside WORKSPACE_LIMITS; move the arm "
+                "to a safe in-workspace pose before starting."
+            )
+        mode_code = arm.set_mode(1)
+        if mode_code != 0:
+            raise RuntimeError(f"Could not enable xArm servo mode (code {mode_code})")
+        state_code = arm.set_state(0)
+        if state_code != 0:
+            raise RuntimeError(
+                f"Could not enable xArm motion after servo mode (code {state_code})"
+            )
+
         print(
-            f"[INFO] Following at {HAND_HEIGHT_ABOVE_MM:.0f} mm camera-center "
-            "height above the palm. Press q/ESC to stop."
+            f"[INFO] Streaming servo targets toward a camera-center height of "
+            f"{HAND_HEIGHT_ABOVE_MM:.0f} mm above the palm. Press q/ESC to stop."
         )
         cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
 
         hand_samples = deque(maxlen=STABLE_FRAMES)
         follow_started = False
         loss_started_at = None
-        last_command_at = 0.0
+        last_servo_command_at = time.monotonic()
 
         while True:
             frames = pipeline.wait_for_frames()
@@ -418,10 +438,9 @@ def main():
 
             status = "Show palm to camera"
             depth_m = 0.0
-            target_camera_base = None
+            servo_target = None
+            servo_speed = FOLLOW_TCP_SPEED
 
-            # Do not use an eye-in-hand sample while the arm is moving: the
-            # current TCP pose would not correspond precisely to the frame.
             state_code, arm_state = arm.get_state()
             if state_code != 0:
                 raise RuntimeError(f"xArm get_state failed with code {state_code}")
@@ -430,9 +449,14 @@ def main():
                     f"xArm is paused/stopping (state {arm_state}); "
                     "clear the controller condition and restart."
                 )
-            arm_is_moving = arm_state == 1
-            if arm_is_moving:
-                hand_samples.clear()
+            # Servo mode is deliberately updated while the arm is moving.
+            # Each image is transformed with the latest measured TCP pose.
+            tcp_pose = read_valid_tcp_pose(arm)
+            if not within_workspace(tcp_pose):
+                raise RuntimeError(
+                    "Measured TCP pose left WORKSPACE_LIMITS; stopping following."
+                )
+            servo_target = tcp_pose.copy()
 
             if pixel is not None:
                 tracker.draw(color_image, landmarks, pixel)
@@ -441,108 +465,95 @@ def main():
                 )
                 if depth_m > 0:
                     loss_started_at = None
-                    if arm_is_moving:
-                        status = "Arm moving; waiting for a settled pose"
-                    else:
-                        tcp_pose = read_valid_tcp_pose(arm)
-                        camera_point_m = deproject_pixel(
-                            intrinsics, pixel, depth_m
+                    camera_point_m = deproject_pixel(
+                        intrinsics, pixel, depth_m
+                    )
+                    hand_base, rotation_base_tcp = camera_point_to_base(
+                        camera_point_m,
+                        tcp_pose,
+                        rotation_tcp_cam,
+                        translation_tcp_cam,
+                    )
+
+                    if hand_samples:
+                        previous_center = np.median(
+                            np.asarray(hand_samples), axis=0
                         )
-                        hand_base, rotation_base_tcp = camera_point_to_base(
-                            camera_point_m,
+                        jump_limit = (
+                            STABILITY_RADIUS_MM
+                            if not follow_started
+                            else HAND_JUMP_REJECT_MM
+                        )
+                        if np.linalg.norm(hand_base - previous_center) > jump_limit:
+                            hand_samples.clear()
+                            status = "Hand position jump; reacquiring stable palm"
+                    hand_samples.append(hand_base)
+
+                    if len(hand_samples) < STABLE_FRAMES:
+                        status = (
+                            f"Stabilizing hand: {len(hand_samples)}/{STABLE_FRAMES}"
+                        )
+                    else:
+                        follow_started = True
+                        filtered_hand = np.median(
+                            np.asarray(hand_samples), axis=0
+                        )
+                        target_camera_base = filtered_hand + np.array(
+                            [0.0, 0.0, HAND_HEIGHT_ABOVE_MM]
+                        )
+                        tcp_goal = camera_goal_to_tcp_goal(
+                            target_camera_base,
                             tcp_pose,
-                            rotation_tcp_cam,
+                            rotation_base_tcp,
                             translation_tcp_cam,
                         )
+                        status = (
+                            "Palm base "
+                            f"{np.round(filtered_hand).astype(int).tolist()} mm; "
+                            f"camera goal {np.round(target_camera_base).astype(int).tolist()} mm"
+                        )
 
-                        if hand_samples:
-                            previous_center = np.median(
-                                np.asarray(hand_samples), axis=0
-                            )
-                            jump_limit = (
-                                STABILITY_RADIUS_MM
-                                if not follow_started
-                                else HAND_JUMP_REJECT_MM
-                            )
-                            if np.linalg.norm(hand_base - previous_center) > jump_limit:
-                                hand_samples.clear()
-                                status = "Hand position jump; reacquiring stable palm"
-                        hand_samples.append(hand_base)
-
-                        if len(hand_samples) < STABLE_FRAMES:
-                            status = (
-                                f"Stabilizing hand: {len(hand_samples)}/{STABLE_FRAMES}"
-                            )
+                        if not within_workspace(target_camera_base):
+                            status = "Camera target outside workspace; holding"
+                        elif not within_workspace(tcp_goal):
+                            status = "TCP target outside workspace; holding"
                         else:
-                            follow_started = True
-                            filtered_hand = np.median(
-                                np.asarray(hand_samples), axis=0
-                            )
-                            target_camera_base = filtered_hand + np.array(
-                                [0.0, 0.0, HAND_HEIGHT_ABOVE_MM]
-                            )
-                            tcp_goal = camera_goal_to_tcp_goal(
-                                target_camera_base,
-                                tcp_pose,
-                                rotation_base_tcp,
-                                translation_tcp_cam,
-                            )
-                            status = (
-                                "Palm base "
-                                f"{np.round(filtered_hand).astype(int).tolist()} mm; "
-                                f"camera goal {np.round(target_camera_base).astype(int).tolist()} mm"
-                            )
-
-                            if not within_workspace(target_camera_base):
-                                status = "Camera target outside workspace; holding"
-                                target_camera_base = None
-                            elif not within_workspace(tcp_goal):
-                                status = "TCP target outside workspace; holding"
-                                target_camera_base = None
+                            goal_distance = float(np.linalg.norm(
+                                tcp_goal[:3] - tcp_pose[:3]
+                            ))
+                            if goal_distance <= TARGET_DEADZONE_MM:
+                                status = "At target"
                             else:
-                                now = time.time()
-                                current_xyz = tcp_pose[:3]
-                                goal_distance = float(np.linalg.norm(
-                                    tcp_goal[:3] - current_xyz
-                                ))
-                                if goal_distance <= TARGET_DEADZONE_MM:
-                                    status = "At target"
-                                elif now - last_command_at >= MIN_COMMAND_INTERVAL_S:
-                                    command_xyz = limit_target_step(
-                                        current_xyz, tcp_goal[:3]
+                                servo_speed = speed_for_target(tcp_goal[:3])
+                                elapsed = time.monotonic() - last_servo_command_at
+                                update_dt = min(
+                                    max(elapsed, MIN_SERVO_UPDATE_DT_S),
+                                    MAX_SERVO_UPDATE_DT_S,
+                                )
+                                max_step = servo_speed * update_dt
+                                command_xyz = limit_target_step(
+                                    tcp_pose[:3], tcp_goal[:3], max_step
+                                )
+                                if within_workspace(command_xyz):
+                                    servo_target = np.concatenate(
+                                        (command_xyz, tcp_pose[3:6])
                                     )
-                                    if not within_workspace(command_xyz):
-                                        status = "Limited TCP step outside workspace; holding"
-                                    else:
-                                        speed = speed_for_target(command_xyz)
-                                        result = arm.set_position(
-                                            x=float(command_xyz[0]),
-                                            y=float(command_xyz[1]),
-                                            z=float(command_xyz[2]),
-                                            roll=float(tcp_pose[3]),
-                                            pitch=float(tcp_pose[4]),
-                                            yaw=float(tcp_pose[5]),
-                                            speed=speed,
-                                            wait=False,
-                                        )
-                                        if result != 0:
-                                            raise RuntimeError(
-                                                f"xArm rejected set_position "
-                                                f"with code {result}"
-                                            )
-                                        last_command_at = now
-                                        status += f" | command {speed:.0f} mm/s"
+                                    status += (
+                                        f" | streaming {servo_speed:.0f} mm/s"
+                                    )
+                                else:
+                                    status = "Limited TCP step outside workspace; holding"
                 else:
-                    status = "Palm detected, but depth is invalid; no new target"
+                    status = "Palm depth invalid; holding current pose"
                     if follow_started and loss_started_at is None:
-                        loss_started_at = time.time()
+                        loss_started_at = time.monotonic()
             elif follow_started:
-                status = "Palm lost; waiting briefly without issuing targets"
+                status = "Palm lost; holding current pose"
                 if loss_started_at is None:
-                    loss_started_at = time.time()
+                    loss_started_at = time.monotonic()
 
             if follow_started and loss_started_at is not None:
-                if time.time() - loss_started_at >= HAND_LOSS_TIMEOUT_S:
+                if time.monotonic() - loss_started_at >= HAND_LOSS_TIMEOUT_S:
                     status = "Palm lost; stopping arm and requiring manual restart"
                     print(f"[STOP] {status}")
                     try:
@@ -552,6 +563,20 @@ def main():
                     except Exception as exc:
                         print(f"[WARNING] Could not pause xArm after hand loss: {exc}")
                     break
+
+            # Stream a fresh setpoint every camera frame. If no safe target was
+            # computed, servo_target remains the measured pose to hold position.
+            result = arm.set_servo_cartesian(
+                servo_target.tolist(),
+                speed=servo_speed,
+                is_radian=False,
+                is_tool_coord=False,
+            )
+            if result != 0:
+                raise RuntimeError(
+                    f"xArm rejected set_servo_cartesian with code {result}"
+                )
+            last_servo_command_at = time.monotonic()
 
             cv2.putText(
                 color_image, f"Depth: {depth_m:.3f} m",

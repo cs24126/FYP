@@ -200,7 +200,8 @@ Behavior:
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
 - Speed is halved when the target is within **50 mm** of any workspace limit
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
-- Follow commands are median-filtered and step-limited; camera measurements are used for motion only while the arm is idle
+- Uses xArm Cartesian servo mode and streams a bounded target every camera frame, including while the arm is moving, instead of stop/start position commands
+- Hand position is median-filtered and each streamed step is rate-limited; the measured TCP pose is refreshed every frame
 - Motion is refused in mock/simulation mode; the operator must type `FOLLOW` to arm it
 - The vacuum must already be off; the demo does not actuate the gripper
 - Losing the palm for 0.5 seconds pauses the arm and requires restarting the demo
