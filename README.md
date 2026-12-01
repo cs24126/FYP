@@ -183,7 +183,7 @@ The RealSense D435i provides live stream intrinsics and depth; no separate depth
 
 `TOOL_OFFSET_XY` separately compensates for a suction nozzle that is offset from the TCP.
 
-By default, `07` streams the D435, detects a square, and shows combined RGB + depth feedback. It waits for a stable detection before moving. Set `USE_LIVE_CAMERA=0` (or `USE_LIVE_CAMERA = False` in the script) to use the hardcoded demo point instead.
+By default, `07` streams the D435, detects a square, and shows combined RGB + depth feedback. It waits for a stable detection before moving. Its approach speed ramps from 25 mm/s near the image center to 120 mm/s at an image edge; it caps speed near workspace limits and keeps the final grasp descent slower. Set `USE_LIVE_CAMERA=0` (or `USE_LIVE_CAMERA = False` in the script) to use the hardcoded demo point instead.
 
 ## Hand Following
 
@@ -204,7 +204,7 @@ Behavior:
 - Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
 - Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
-- Speed is halved when the target is within **50 mm** of any workspace limit
+- Tracking speed ramps from **12 mm/s at image center to 60 mm/s at an image edge**; within 50 mm of a workspace limit it is capped at 20 mm/s
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
 - Uses xArm Cartesian servo mode and streams a bounded target every camera frame, including while the arm is moving, instead of stop/start position commands
 - Hand position is median-filtered and each streamed step is rate-limited; the measured TCP pose is refreshed every frame
@@ -229,7 +229,7 @@ python 08_hand_following.py
 
 ## Servo-Guided Square Pick and Place
 
-`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height. After a stable centered target, the TCP moves **+50 mm in base X**, then **-200 mm in base Z**, activates vacuum, and completes the place sequence using the same bin coordinates as `07`.
+`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; servo speed increases with marker distance from image center and is fastest at the edge. After a stable centered target, the TCP moves **+50 mm in base X**, then **-200 mm in base Z**, activates vacuum, and completes the place sequence using the same bin coordinates as `07`.
 
 Run it with the physical xArm and D435i connected:
 

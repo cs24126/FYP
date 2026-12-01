@@ -41,9 +41,7 @@ ACQUIRE_Z_OFFSET_MM = -200.0
 PLACE_BIN_XYZ = (300.0, -200.0, 150.0)
 PLACE_CLEARANCE_MM = 60.0
 
-FOLLOW_TCP_SPEED = 40.0
 SLOW_TCP_SPEED = 20.0
-SLOWDOWN_MARGIN_MM = 50.0
 MAX_SERVO_UPDATE_DT_S = 0.05
 MIN_SERVO_UPDATE_DT_S = 0.01
 
@@ -77,17 +75,6 @@ def within_workspace(point):
         WORKSPACE_LIMITS["y_min"] <= y <= WORKSPACE_LIMITS["y_max"] and
         WORKSPACE_LIMITS["z_min"] <= z <= WORKSPACE_LIMITS["z_max"]
     )
-
-
-def speed_for_target(target_xyz):
-    """Use conservative speed close to workspace bounds."""
-    x, y, z = target_xyz
-    margins = (
-        x - WORKSPACE_LIMITS["x_min"], WORKSPACE_LIMITS["x_max"] - x,
-        y - WORKSPACE_LIMITS["y_min"], WORKSPACE_LIMITS["y_max"] - y,
-        z - WORKSPACE_LIMITS["z_min"], WORKSPACE_LIMITS["z_max"] - z,
-    )
-    return SLOW_TCP_SPEED if min(margins) < SLOWDOWN_MARGIN_MM else FOLLOW_TCP_SPEED
 
 
 def read_valid_tcp_pose(arm):
@@ -358,7 +345,7 @@ def main():
             if not within_workspace(tcp_pose):
                 raise RuntimeError("Measured TCP pose left WORKSPACE_LIMITS")
             servo_target = tcp_pose.copy()
-            servo_speed = FOLLOW_TCP_SPEED
+            servo_speed = helpers.MIN_FOLLOW_TCP_SPEED
             status = f"Squares: {len(squares)} | waiting for target"
 
             if pixel is not None and TARGET_DEPTH_MIN_M <= depth_m <= TARGET_DEPTH_MAX_M:
@@ -448,7 +435,13 @@ def main():
                     elif not within_workspace(tcp_goal):
                         status = "TCP target outside workspace; holding"
                     elif np.linalg.norm(desired_delta) > helpers.TARGET_DEADZONE_MM:
-                        servo_speed = speed_for_target(tcp_goal[:3])
+                        servo_speed = helpers.speed_for_target(
+                            tcp_goal[:3],
+                            pixel_error,
+                            width,
+                            height,
+                            (intrinsics.ppx, intrinsics.ppy),
+                        )
                         elapsed = time.monotonic() - last_servo_command_at
                         update_dt = min(
                             max(elapsed, MIN_SERVO_UPDATE_DT_S),
