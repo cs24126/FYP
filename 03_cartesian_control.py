@@ -29,10 +29,6 @@ def main():
     arm = connect_robot()
 
     try:
-        # Step 1: Start from the safe Joint Ready Pose
-        print("\n[Step 1] Moving to Initial Ready Pose...")
-        arm.set_servo_angle(angle=JOINT_READY_POSE, speed=25, wait=True)
-
         # Query starting Cartesian pose
         code, current_pose = arm.get_position()
         if code != 0:
@@ -45,10 +41,10 @@ def main():
 
         # Step 2: Absolute Cartesian move to a known safe inspection point
         # End-effector pointing vertically downward (Roll=180°, Pitch=0°, Yaw=0°)
-        target_x = 35.0
+        target_x = 350.0
         target_y = 0.0
-        target_z = 25.0
-        target_roll = 18.0
+        target_z = 250.0
+        target_roll = 180.0
         target_pitch = 0.0
         target_yaw = 0.0
 

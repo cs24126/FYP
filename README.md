@@ -1,6 +1,6 @@
-# xArm 6 + Intel RealSense D435 — Robotics & Vision FYP
+# xArm 6 + Intel RealSense D435i — Robotics & Vision FYP
 
-A collection of runnable Python tutorials for the **UFACTORY xArm 6** manipulator and the **Intel RealSense D435** depth camera. The examples cover joint and Cartesian motion, vacuum suction control, pick-and-place, depth measurement, eye-in-hand calibration, vision-guided grasping, and real-time hand following.
+A collection of runnable Python tutorials for the **UFACTORY xArm 6** manipulator and the **Intel RealSense D435i** depth camera. The examples cover joint and Cartesian motion, vacuum suction control, pick-and-place, depth measurement, eye-in-hand calibration, vision-guided grasping, and real-time hand following.
 
 Most robot demos fall back to a built-in mock simulator when the robot is unreachable. `09` and `08`'s first-run visual-servo calibration require a real xArm; `08` also requires the D435i and a stationary visible hand during its small probe moves.
 
@@ -9,7 +9,7 @@ Most robot demos fall back to a built-in mock simulator when the robot is unreac
 - Joint-space and Cartesian control for the xArm 6
 - UFACTORY vacuum suction gripper control
 - Pick-and-place state machine with approach/retreat heights
-- RealSense D435 + OpenCV depth measurement
+- RealSense D435i + OpenCV depth measurement
 - Camera-to-robot coordinate transformation
 - Live square detection with RGB + depth feedback in `07`
 - Vision-guided suction pick-and-place
@@ -35,12 +35,13 @@ Most robot demos fall back to a built-in mock simulator when the robot is unreac
 | `08_hand_following.py` | Real-time hand tracking and constant-height following (MediaPipe Tasks backend) |
 | `09_eye_in_hand_calibration.py` | Interactive checkerboard eye-in-hand calibration |
 | `10_vision_guided_pick_and_place_servo.py` | New square pick-and-place variant using the saved visual-servo Jacobian; leaves `07` unchanged |
+| `11_tennis_ball_tracking.py` | Predictive horizontal tennis-ball centering |
 
 ## Requirements
 
 - Python 3.8+
 - UFACTORY xArm 6 (optional; the mock simulator is used otherwise)
-- Intel RealSense D435 on a USB 3.0 port (for the vision demos)
+- Intel RealSense D435i on a USB 3.0 port (for the vision demos)
 
 Install dependencies:
 
@@ -86,7 +87,7 @@ Connect the PC to the xArm control box and verify the network link:
 ping 192.168.1.185
 ```
 
-Then run a demo:
+Set `USE_MOCK = False` in `config.py` for hardware. Clear the path to the ready pose before starting any robot demo, including the connection check.
 
 ```powershell
 python 01_test_connection.py
@@ -102,7 +103,7 @@ The PC must be on the same subnet, for example `192.168.1.100` with subnet mask 
 
 ## Robot Initialization
 
-Every demo uses `connect_robot()` from `robot_utils.py`, which performs the required handshake:
+Every robot demo uses `connect_robot()` from `robot_utils.py`, which performs the required handshake:
 
 ```python
 arm.clean_error()
@@ -110,6 +111,8 @@ arm.clean_warn()
 arm.motion_enable(True)
 arm.set_mode(0)   # Position control mode
 arm.set_state(0)  # Motion ready state
+arm.set_servo_angle(angle=JOINT_READY_POSE, speed=DEFAULT_JOINT_SPEED,
+                    mvacc=DEFAULT_JOINT_ACC, is_radian=False, wait=True)
 ```
 
 `connect_robot()` first tries the real SDK with a 2-second timeout, then silently falls back to `MockXArmAPI`. If `xarm-python-sdk` is not installed, the mock is used automatically.
@@ -141,7 +144,7 @@ The pick-and-place examples (`05` and `07`) use the same API in place of a paral
 
 ## RealSense Depth Measurement
 
-`06_realsense_depth_measurement.py` streams aligned RGB and depth frames from the D435 and detects square objects using:
+`06_realsense_depth_measurement.py` streams aligned RGB and depth frames from the D435i and detects square objects using:
 
 1. Grayscale and Gaussian blur
 2. Canny edge detection
@@ -156,7 +159,7 @@ Depth is sampled from a median-filtered window around the object centroid, then 
 point_3d = rs.rs2_deproject_pixel_to_point(intrinsics, [u, v], depth_m)
 ```
 
-Run it with a D435 connected:
+Run it with a D435i connected:
 
 ```powershell
 python 06_realsense_depth_measurement.py
@@ -212,7 +215,7 @@ Behavior:
 - The vacuum must already be off; the demo does not actuate the gripper
 - If the palm or valid depth is lost, the arm holds its current pose and waits up to **30 seconds** for reacquisition; it resumes after the hand stabilizes or exits if the timeout expires
 
-Run it with a D435 and robot connected:
+Run it with a D435i and robot connected:
 
 ```powershell
 python 08_hand_following.py
@@ -237,6 +240,18 @@ Run it with the physical xArm and D435i connected:
 python 10_vision_guided_pick_and_place_servo.py
 ```
 
+## Tennis-ball centering
+
+Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and run `09` with that same TCP and camera mounting. Measure the pusher's horizontal radius at ball-center height. The ball center and the entire stroke must be reachable above the configured Z floor.
+
+Run the following from the project directory, substituting your measured radius for the example value of 12 mm.
+
+```powershell
+python 11_tennis_ball_tracking.py --tool-radius-mm 12
+```
+
+The two vertical lines mark the horizontal center band in the ready-pose view. After two seconds of continuous detections, the tracker fits a rolling velocity and predicts the ball position at contact. It approaches from the outside, advances 5 mm past estimated first contact at 25 mm/s, lifts, and returns to the observation pose. Free-space motion requests 200 mm/s. Each stroke starts with fresh observations. The fit assumes nearly constant velocity until contact. Bounces, changing speed, tool geometry, and rolling friction affect the actual displacement. Press Q or Esc in the preview, or Ctrl+C in the terminal, to stop.
+
 ## Safety
 
 - Keep the physical **Emergency Stop** button within reach whenever hardware is connected.
@@ -258,7 +273,6 @@ python 10_vision_guided_pick_and_place_servo.py
 | `module 'mediapipe' has no attribute 'solutions'` | Not used by `08`; it uses `mediapipe.tasks`. Download `hand_landmarker.task` and set `HAND_MODEL_PATH` |
 | `07` never detects a square | Improve lighting, place the object 0.3–2.0 m away, and check that its area/aspect ratio falls inside the detector limits |
 | `08` depth reads zero | Avoid reflective/dark surfaces; its valid-depth filter is 0.10–2.0 m, but close-range D435i depth may still be unreliable |
-| Safety abort in `03_cartesian_control.py` | Its target `(35, 0, 25)` is outside the configured limits; update the coordinates before running |
 
 ## Notes
 

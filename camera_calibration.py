@@ -73,3 +73,27 @@ def compare_color_intrinsics(calibration, intrinsics, width, height, tolerance_p
     if saved_coeffs.size and np.max(np.abs(saved_coeffs - live_coeffs)) > 1e-6:
         return False, "live color distortion coefficients differ from the calibration file"
     return True, "live color intrinsics match the calibration file"
+
+
+def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
+    """Convert xArm roll/pitch/yaw in degrees to a rotation matrix."""
+    roll = np.radians(roll_deg)
+    pitch = np.radians(pitch_deg)
+    yaw = np.radians(yaw_deg)
+
+    rx = np.array([
+        [1.0, 0.0, 0.0],
+        [0.0, np.cos(roll), -np.sin(roll)],
+        [0.0, np.sin(roll), np.cos(roll)],
+    ])
+    ry = np.array([
+        [np.cos(pitch), 0.0, np.sin(pitch)],
+        [0.0, 1.0, 0.0],
+        [-np.sin(pitch), 0.0, np.cos(pitch)],
+    ])
+    rz = np.array([
+        [np.cos(yaw), -np.sin(yaw), 0.0],
+        [np.sin(yaw), np.cos(yaw), 0.0],
+        [0.0, 0.0, 1.0],
+    ])
+    return rz @ ry @ rx

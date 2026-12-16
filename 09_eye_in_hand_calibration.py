@@ -170,7 +170,7 @@ def main():
     print("- The arm-mounted camera must see the full board at each sample pose.")
     print("- Collect at least 10 poses, ideally 15-20, with varied TCP rotations.")
     print("- Put a small unique mark by the board's first inner corner to track orientation.")
-    print("- This script only reads poses; it does not move the robot.")
+    print("- Connecting moves the arm to ready pose. Position the arm manually for subsequent samples.")
     input("Secure the board and robot, then press Enter to connect...")
 
     arm = connect_robot()

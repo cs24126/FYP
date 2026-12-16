@@ -20,6 +20,7 @@ python 09_eye_in_hand_calibration.py        # requires real xArm + fixed checker
 - `connect_robot()` attempts the real SDK with a 2s timeout, then **silently** uses `MockXArmAPI`; it also silently mocks if `xarm-python-sdk` is missing. Don't read a mock run as proof hardware works.
 - Reuse `connect_robot()` / `safe_shutdown()` rather than hand-rolling init. Order matters: `clean_error` -> `clean_warn` -> `motion_enable(True)` -> `set_mode(0)` -> `set_state(0)`.
 - The mock implements only a subset of the SDK. Guard optional calls with `hasattr` (see `clean_gripper_error` in `04_gripper_control.py`) and update `mock_xarm.py` when adding SDK methods used by demos.
+- All robot demos enter the configured joint ready pose during connection.
 - Always pass `wait=True` to motion commands.
 
 ## Conventions
@@ -33,8 +34,8 @@ python 09_eye_in_hand_calibration.py        # requires real xArm + fixed checker
 - Keep `06` independent of the robot. `07` uses live square detection by default; `USE_LIVE_CAMERA=0` selects the hardcoded demo point.
 - `08` uses the MediaPipe Tasks `HandLandmarker` API only; it needs `hand_landmarker.task` via `HAND_MODEL_PATH`. Do not add a `mediapipe.solutions` dependency.
 - Continuous tracking loops are the only place `wait=False` is appropriate; throttle commands as `08` does.
-- New tutorials: name `10_*.py` (09 is the calibration workflow), follow the `main()` + `if __name__ == "__main__"` + `try/finally safe_shutdown(arm)` pattern.
+- New tutorials: use the next available number (currently `12_*.py`), follow the `main()` + `if __name__ == "__main__"` + `try/finally safe_shutdown(arm)` pattern.
 
-## Known inconsistency
+## Cartesian example
 
-- `03_cartesian_control.py` targets `(35, 0, 25)`, which violates `x_min=150` / `z_min=60`; it aborts at Step 2. Fix the coordinates, not the safety limits.
+- `03_cartesian_control.py` uses the inspection point `(350, 0, 250)` mm.

@@ -25,18 +25,6 @@ def main():
     arm = connect_robot()
 
     try:
-        # Step 1: Move to standard Ready Pose
-        print("\n[Step 1] Moving to Ready Pose...")
-        code = arm.set_servo_angle(
-            angle=JOINT_READY_POSE,
-            speed=DEFAULT_JOINT_SPEED,
-            mvacc=DEFAULT_JOINT_ACC,
-            wait=True
-        )
-        if code != 0:
-            print(f"[ERROR] Failed to move to ready pose: code={code}")
-            return
-
         # Query and display joint angles
         _, current_angles = arm.get_servo_angle()
         print(f"Current Joint Angles: {[round(a, 1) for a in current_angles]}")

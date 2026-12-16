@@ -3,9 +3,9 @@ Utility functions for UFACTORY xArm 6
 Handles connection initialization, safety boundary verification, and safe shutdown.
 """
 
-import sys
 import time
-from config import ROBOT_IP, IS_RADIAN, USE_MOCK, WORKSPACE_LIMITS
+from config import (ROBOT_IP, IS_RADIAN, USE_MOCK, WORKSPACE_LIMITS,
+                    JOINT_READY_POSE, DEFAULT_JOINT_SPEED, DEFAULT_JOINT_ACC)
 
 # Import real SDK or Mock
 try:
@@ -57,26 +57,24 @@ def connect_robot(ip=ROBOT_IP, is_radian=IS_RADIAN, force_mock=USE_MOCK):
         print(">> Running in SIMULATOR/MOCK mode <<")
         arm = MockXArmAPI(port=ip, is_radian=is_radian)
 
-    # Standard initialization routine
-    print("Executing initialization sequence:")
-    
-    # 1. Clear any latched controller errors and warnings
-    arm.clean_error()
-    arm.clean_warn()
+    def check(code, operation):
+        if code != 0:
+            raise RuntimeError(f"xArm {operation} failed (code {code})")
 
-    # 2. Enable motion on all 6 joint motors
-    arm.motion_enable(enable=True)
-
-    # 3. Mode 0 = Position Control Mode (Standard trajectory generation)
-    arm.set_mode(0)
-
-    # 4. State 0 = Sport/Ready State (Ready to accept motion commands)
-    arm.set_state(0)
-
-    # Brief delay for state stabilization
-    time.sleep(0.5)
-
-    print("xArm 6 initialized and ready.")
+    try:
+        check(arm.clean_error(), "clear errors")
+        check(arm.clean_warn(), "clear warnings")
+        check(arm.motion_enable(enable=True), "enable motion")
+        check(arm.set_mode(0), "position mode")
+        check(arm.set_state(0), "ready state")
+        time.sleep(0.5)
+        print("Moving to configured joint ready pose...")
+        check(arm.set_servo_angle(angle=JOINT_READY_POSE, is_radian=False,
+                                  speed=DEFAULT_JOINT_SPEED, mvacc=DEFAULT_JOINT_ACC,
+                                  wait=True), "startup ready pose")
+    except BaseException:
+        safe_shutdown(arm)
+        raise
     return arm
 
 

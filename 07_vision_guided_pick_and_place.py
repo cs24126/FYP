@@ -28,7 +28,7 @@ import numpy as np
 from robot_utils import connect_robot, safe_shutdown, is_within_limits
 from config import JOINT_READY_POSE, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
-from camera_calibration import compare_color_intrinsics, load_eye_in_hand_calibration
+from camera_calibration import compare_color_intrinsics, load_eye_in_hand_calibration, rpy_to_matrix
 
 # ==============================================================================
 # Eye-in-Hand Calibration (camera mounted on the robot/gripper)
@@ -59,30 +59,6 @@ MIN_VISION_SPEED = 25.0
 MAX_VISION_SPEED = 120.0
 WORKSPACE_EDGE_SPEED_CAP = 30.0
 WORKSPACE_SLOW_MARGIN_MM = 50.0
-
-
-def rpy_to_matrix(roll_deg, pitch_deg, yaw_deg):
-    """Convert xArm roll/pitch/yaw in degrees to a rotation matrix."""
-    roll = np.radians(roll_deg)
-    pitch = np.radians(pitch_deg)
-    yaw = np.radians(yaw_deg)
-
-    rx = np.array([
-        [1.0, 0.0, 0.0],
-        [0.0, np.cos(roll), -np.sin(roll)],
-        [0.0, np.sin(roll), np.cos(roll)],
-    ])
-    ry = np.array([
-        [np.cos(pitch), 0.0, np.sin(pitch)],
-        [0.0, 1.0, 0.0],
-        [-np.sin(pitch), 0.0, np.cos(pitch)],
-    ])
-    rz = np.array([
-        [np.cos(yaw), -np.sin(yaw), 0.0],
-        [np.sin(yaw), np.cos(yaw), 0.0],
-        [0.0, 0.0, 1.0],
-    ])
-    return rz @ ry @ rx
 
 
 def camera_to_robot_coordinates(cam_point_m, tcp_pose):
