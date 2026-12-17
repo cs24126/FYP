@@ -202,7 +202,7 @@ By default, `07` streams the D435, detects a square, and shows combined RGB + de
 
 Behavior:
 
-- Waits for five stable detections, then follows at a **200 mm camera-center-to-palm vertical offset**
+- After ready pose, aligns the TCP straight down at (180, 0, 0) degrees for calibration and tracking. Waits for five stable detections, then follows at a **200 mm camera-center-to-palm vertical offset**
 - On first run, requires the operator to type `CALIBRATE`; the arm makes slow, workspace-checked **±8 mm X/Y/Z probes** while the hand remains still
 - Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
 - Uses the configured camera optical-center position in TCP coordinates `[80, 0, 100]` mm
@@ -252,7 +252,7 @@ Run from the project directory.
 python 11_tennis_ball_tracking.py
 ```
 
-The two vertical lines mark the horizontal center band in the ready-pose view. After two seconds of continuous detections, the tracker fits a rolling velocity and predicts the ball position at contact. It approaches from the outside, advances 5 mm past estimated first contact at 25 mm/s, lifts, and returns to the observation pose. Free-space motion requests 200 mm/s. Each stroke starts with fresh observations. The fit assumes nearly constant velocity until contact. Bounces, changing speed, tool geometry, and rolling friction affect the actual displacement. Press Q or Esc in the preview, or Ctrl+C in the terminal, to stop.
+The two vertical lines mark the horizontal center band in the ready-pose view. Brief detection gaps up to 0.30 seconds are tolerated. The preview shows why detection or motion is on hold. After two seconds of observations, the tracker fits a rolling velocity and predicts the ball position at contact. It approaches from the outside, advances 5 mm past estimated first contact at 25 mm/s, lifts, and returns to the observation pose. Free-space motion requests 200 mm/s. Each stroke starts with fresh observations. The fit assumes nearly constant velocity until contact. Bounces, changing speed, tool geometry, and rolling friction affect the actual displacement. Press Q or Esc in the preview, or Ctrl+C in the terminal, to stop.
 
 ## Safety
 

@@ -37,6 +37,7 @@ except (ImportError, OSError):
 
 # Tracking parameters (mm unless noted).
 HAND_HEIGHT_ABOVE_MM = 200.0
+DOWN_RPY = (180.0, 0.0, 0.0)  # TCP orientation in robot-base degrees
 MAX_TRACK_SPEED_MM_S = 120.0
 TRACK_SPEED_PER_MM = 2.0  # mm/s per mm of requested TCP correction
 SLOW_TCP_SPEED = 40.0
@@ -504,9 +505,7 @@ def move_calibration_pose(arm, target_pose):
         x=float(target_pose[0]),
         y=float(target_pose[1]),
         z=float(target_pose[2]),
-        roll=float(target_pose[3]),
-        pitch=float(target_pose[4]),
-        yaw=float(target_pose[5]),
+        roll=DOWN_RPY[0], pitch=DOWN_RPY[1], yaw=DOWN_RPY[2],
         speed=CALIBRATION_SPEED_MM_S,
         mvacc=CALIBRATION_ACCEL_MM_S2,
         wait=True,
@@ -743,6 +742,14 @@ def main():
                 "to a safe in-workspace pose before starting."
             )
 
+        angle_error = (starting_pose[3:] - DOWN_RPY + 180) % 360 - 180
+        if np.max(np.abs(angle_error)) > 0.2:
+            print("[INFO] Aligning the TCP straight down at its current XYZ.")
+            starting_pose = move_calibration_pose(arm, starting_pose)
+            angle_error = (starting_pose[3:] - DOWN_RPY + 180) % 360 - 180
+            if np.max(np.abs(angle_error)) > 0.2:
+                raise RuntimeError("TCP did not reach the requested downward orientation.")
+
         lateral_calibration = None
         try:
             lateral_calibration = load_lateral_calibration(
@@ -894,6 +901,7 @@ def main():
                     "Measured TCP pose left WORKSPACE_LIMITS; stopping following."
                 )
             servo_target = tcp_pose.copy()
+            servo_target[3:] = DOWN_RPY
 
             if pixel is not None:
                 tracker.draw(color_image, landmarks, pixel)
@@ -998,7 +1006,7 @@ def main():
                             )
                             if within_workspace(command_xyz):
                                 servo_target = np.concatenate(
-                                    (command_xyz, tcp_pose[3:6])
+                                    (command_xyz, DOWN_RPY)
                                 )
                                 status += f" | streaming {servo_speed:.0f} mm/s"
                             else:

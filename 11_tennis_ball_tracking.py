@@ -15,6 +15,7 @@ from robot_utils import connect_robot, is_within_limits, safe_shutdown
 
 BALL_RADIUS = 33.5  # mm
 OBSERVE_SECONDS = 2.0
+MAX_SAMPLE_GAP = 0.30  # seconds between accepted measurements
 MAX_FORECAST = 3.0  # seconds since the last measurement
 DEADBAND_PX = 18
 STROKE = 5.0  # mm beyond first contact
@@ -27,20 +28,26 @@ WINDOW = "Tennis ball | Q / Esc to stop"
 def detect_ball(image, depth, camera):
     """Select one round yellow-green object consistent with tennis-ball size."""
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (22, 65, 55), (48, 255, 255))
+    mask = cv2.inRange(hsv, (17, 45, 40), (85, 255, 255))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     candidates = []
+    reason = "Looking for a yellow-green ball"
     for contour in contours:
         (x, y), radius = cv2.minEnclosingCircle(contour)
         area = cv2.contourArea(contour)
-        if radius < 6 or area < 0.78 * np.pi * radius**2:
+        if radius < 6 or area < 0.65 * np.pi * radius**2:
             continue
         u, v = int(round(x)), int(round(y))
         if min(x, y, camera.width-1-x, camera.height-1-y) < radius-1:
             continue
-        patch = depth[v-2:v+3, u-2:u+3]
-        valid = patch[patch > 0]
-        if valid.size < 13:
+        half = max(2, round(radius * 0.32))
+        patch = depth[v-half:v+half+1, u-half:u+half+1]
+        yy, xx = np.ogrid[-half:half+1, -half:half+1]
+        valid = patch[(xx*xx + yy*yy <= half*half) & (patch > 0)]
+        reason = "Ball-shaped object: insufficient valid depth"
+        if valid.size < max(6, 0.20 * np.pi * half**2):
             continue
         z = float(np.median(valid)) * camera.depth_scale
         surface = np.asarray(camera.deproject_to_3d(u, v, z)) * 1000
@@ -48,9 +55,12 @@ def detect_ball(image, depth, camera):
             continue
         center = surface + BALL_RADIUS * surface / np.linalg.norm(surface)
         apparent_radius = radius * center[2] / camera.intrinsics.fx
-        if 0.75 * BALL_RADIUS <= apparent_radius <= 1.25 * BALL_RADIUS:
+        reason = f"Object radius {apparent_radius:.0f} mm: outside tennis-ball range"
+        if 0.65 * BALL_RADIUS <= apparent_radius <= 1.35 * BALL_RADIUS:
             candidates.append((center, (u, v), round(radius)))
-    return candidates[0] if len(candidates) == 1 else None
+    if len(candidates) == 1:
+        return candidates[0], ""
+    return None, "Multiple ball candidates" if candidates else reason
 
 
 def estimate_motion(samples):
@@ -59,10 +69,15 @@ def estimate_motion(samples):
         return None
     t = times - times[-1]
     points = np.array([p for _, p in samples])
-    velocity, current = np.linalg.lstsq(np.column_stack((t, np.ones_like(t))), points,
-                                        rcond=None)[0]
-    residual = points - current - t[:, None] * velocity
-    if np.max(np.linalg.norm(residual, axis=1)) > 7 or abs(velocity[2]) > 4:
+    design = np.column_stack((t, np.ones_like(t)))
+    velocity, current = np.linalg.lstsq(design, points, rcond=None)[0]
+    residual = np.linalg.norm(points - design @ np.stack((velocity, current)), axis=1)
+    inliers = residual <= 7
+    if (inliers.mean() < 0.85 or not inliers[-1] or
+            t[inliers][-1] - t[inliers][0] < OBSERVE_SECONDS - MAX_SAMPLE_GAP):
+        return None
+    velocity, current = np.linalg.lstsq(design[inliers], points[inliers], rcond=None)[0]
+    if abs(velocity[2]) > 4:
         return None
     velocity[2] = 0  # roll on a level surface
     return current, velocity
@@ -74,37 +89,45 @@ def travel_time(distance, speed, acc):
     return distance / speed + speed / acc
 
 
+def forecast_limit(model):
+    # Allow extra transit time only when extrapolation adds at most 2 mm of travel.
+    speed = np.linalg.norm(model[1])
+    return MAX_FORECAST + min(2.0, 2.0 / max(speed, 1.0))
+
+
 def plan_nudge(home, origin, rotation, intr, model, tool_radius, age):
     current, velocity = model
     # Projection of the camera-right axis onto the table.
     right = rotation[:, 0].copy()
     right[2] = 0
     if np.linalg.norm(right) < 0.8:
-        return None
+        return None, "Camera right axis too steep"
     right /= np.linalg.norm(right)
     delay = age
     for _ in range(10):
         ball = current + velocity * delay
         cam = rotation.T @ (ball - origin)
         if cam[2] <= 0:
-            return None
+            return None, "Prediction behind camera"
         error = intr.fx * cam[0] / cam[2] + intr.ppx - (intr.width-1)/2
         if abs(error) <= DEADBAND_PX:
-            return None
+            return None, "Ball inside center band"
         inward = -np.sign(error) * right
         contact = ball - inward * (BALL_RADIUS + tool_radius)
         start = contact - GAP * inward
         end = contact + STROKE * inward
         above = start.copy()
-        above[2] = home[2]
-        if above[2] - start[2] < BALL_RADIUS + 15:
-            return None
+        clearance = BALL_RADIUS + 25.0
+        if home[2] - start[2] < BALL_RADIUS + 15:
+            return None, "Insufficient vertical clearance"
+        # Combine lateral travel and the high part of descent above the ball.
+        above[2] = min(home[2], start[2] + clearance)
         predicted_delay = age + 0.12 + sum(
             travel_time(np.linalg.norm(b-a), FAST_TCP_SPEED, FAST_TCP_ACC)
             for a, b in ((home, above), (above, start))
         ) + travel_time(GAP, CONTACT_SPEED, CONTACT_ACC)
-        if predicted_delay > MAX_FORECAST:
-            return None
+        if predicted_delay > forecast_limit(model):
+            return None, "Approach exceeds forecast horizon"
         if abs(predicted_delay - delay) < 0.015:
             # Check the rolling ball's swept path during the low part of descent.
             descent_end = delay - travel_time(GAP, CONTACT_SPEED, CONTACT_ACC)
@@ -113,15 +136,16 @@ def plan_nudge(home, origin, rotation, intr, model, tool_radius, age):
             speed_sq = velocity @ velocity
             closest = np.clip(relative @ velocity / speed_sq, 0, low_time) if speed_sq > 0 else 0
             if np.linalg.norm(relative - velocity * closest) < BALL_RADIUS + tool_radius + 3:
-                return None
+                return None, "Ball in descent path"
             lifted = end.copy()
             lifted[2] = home[2]
             points = (above, start, end, lifted, home)
-            if all(is_within_limits(*p) for p in points):
-                return points, delay
-            return None
+            for point in points:
+                if not is_within_limits(*point):
+                    return None, f"Outside workspace: XYZ {np.rint(point).astype(int)} mm"
+            return (points, delay), "Nudge ready"
         delay = predicted_delay
-    return None
+    return None, "No converged intercept"
 
 
 def show(image, status):
@@ -172,44 +196,45 @@ def track(arm, camera, mount_rpy, pose, tool_radius):
         aligned = camera.align.process(frames)
         color, depth = aligned.get_color_frame(), aligned.get_depth_frame()
         if not color or not depth:
-            samples.clear()
             continue
         image = np.asanyarray(color.get_data()).copy()
-        found = detect_ball(image, np.asanyarray(depth.get_data()), camera)
+        found, reason = detect_ball(image, np.asanyarray(depth.get_data()), camera)
         cx = (camera.width - 1) // 2
         for x in (cx - DEADBAND_PX, cx + DEADBAND_PX):
             cv2.line(image, (x, 0), (x, camera.height-1), (255, 180, 0), 1)
         if found is None:
-            samples.clear()
-            show(image, "Waiting for one ball with valid depth")
+            show(image, reason)
             continue
         center, pixel, radius = found
         cv2.circle(image, pixel, radius, (0, 255, 0), 2)
-        if samples and stamp - samples[-1][0] > 0.18:
+        if samples and stamp - samples[-1][0] > MAX_SAMPLE_GAP:
             samples.clear()
         samples.append((stamp, origin + rotation @ center))
         while len(samples) > 1 and stamp - samples[1][0] >= OBSERVE_SECONDS:
             samples.popleft()
         model = estimate_motion(samples)
         plan = None
+        elapsed = stamp - samples[0][0]
+        status = (f"Observing {elapsed:.1f}/{OBSERVE_SECONDS:.0f}s" if elapsed < OBSERVE_SECONDS
+                  else "Waiting for consistent ball position and velocity")
         if model is not None:
-            plan = plan_nudge(home, origin, rotation, camera.intrinsics, model,
+            plan, status = plan_nudge(home, origin, rotation, camera.intrinsics, model,
                               tool_radius, time.monotonic()-stamp)
-        show(image, f"Observing {min(2, stamp-samples[0][0]):.1f}s | x error {pixel[0]-cx:+d}px")
+        show(image, status)
         if plan is None:
             continue
         (above, start, end, lifted, home), horizon = plan
         move(arm, above, angles, image, "Fast transit")
         descent = travel_time(above[2]-start[2], FAST_TCP_SPEED, FAST_TCP_ACC)
         arrival = time.monotonic() - stamp + descent + travel_time(GAP, CONTACT_SPEED, CONTACT_ACC)
-        if arrival > MAX_FORECAST or abs(arrival-horizon)*np.linalg.norm(model[1]) > 4:
+        if arrival > forecast_limit(model) or abs(arrival-horizon)*np.linalg.norm(model[1]) > 4:
             move(arm, home, angles, image, "Forecast expired - returning to observe")
             samples.clear()
             camera.pipeline.poll_for_frames()
             continue
         move(arm, start, angles, image, "Approaching beside ball")
         actual = time.monotonic() - stamp + travel_time(GAP, CONTACT_SPEED, CONTACT_ACC)
-        if actual <= MAX_FORECAST and abs(actual-horizon)*np.linalg.norm(model[1]) <= 4:
+        if actual <= forecast_limit(model) and abs(actual-horizon)*np.linalg.norm(model[1]) <= 4:
             move(arm, end, angles, image, "Gentle nudge", gentle=True)
             move(arm, lifted, angles, image, "Lifting")
         else:
