@@ -1,4 +1,4 @@
-"""Continuously center a yellow-green tennis ball on a level playing surface."""
+"""Continuously center a tennis ball on a level playing surface."""
 import argparse
 from collections import deque
 from importlib import import_module
@@ -26,27 +26,26 @@ WINDOW = "Tennis ball | Q / Esc to stop"
 
 
 def detect_ball(image, depth, camera):
-    """Select one round yellow-green object consistent with tennis-ball size."""
-    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (17, 45, 40), (85, 255, 255))
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    """Outline image circles in amber and select one with tennis-ball size and depth."""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
+    circles = cv2.HoughCircles(
+        blurred, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
+        param1=60, param2=24, minRadius=6, maxRadius=min(gray.shape) // 2,
+    )
+    if circles is None:
+        return None, "Looking for a circular outline"
     candidates = []
-    reason = "Looking for a yellow-green ball"
-    for contour in contours:
-        (x, y), radius = cv2.minEnclosingCircle(contour)
-        area = cv2.contourArea(contour)
-        if radius < 6 or area < 0.65 * np.pi * radius**2:
-            continue
-        u, v = int(round(x)), int(round(y))
-        if min(x, y, camera.width-1-x, camera.height-1-y) < radius-1:
+    reason = "Circle partly outside view"
+    for u, v, radius in np.rint(circles[0]).astype(int):
+        cv2.circle(image, (u, v), radius, (0, 180, 255), 1, cv2.LINE_AA)
+        if min(u, v, gray.shape[1]-1-u, gray.shape[0]-1-v) < radius-1:
             continue
         half = max(2, round(radius * 0.32))
         patch = depth[v-half:v+half+1, u-half:u+half+1]
         yy, xx = np.ogrid[-half:half+1, -half:half+1]
         valid = patch[(xx*xx + yy*yy <= half*half) & (patch > 0)]
-        reason = "Ball-shaped object: insufficient valid depth"
+        reason = "Circle found: insufficient valid depth"
         if valid.size < max(6, 0.20 * np.pi * half**2):
             continue
         z = float(np.median(valid)) * camera.depth_scale
