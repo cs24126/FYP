@@ -22,13 +22,68 @@ STROKE = 5.0  # mm beyond first contact
 GAP = 10.0  # mm clearance before starting the gentle stroke
 CONTACT_SPEED = 25.0
 CONTACT_ACC = 150.0
+CONTRAST = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 WINDOW = "Tennis ball | Q / Esc to stop"
 
 
-def detect_ball(image, depth, camera):
+def ball_center_from_depth(depth, camera, u, v, radius, base_up):
+    """Compare ball returns with the surrounding level surface, in millimeters."""
+    height, width = depth.shape
+    span = int(np.ceil(1.55 * radius))
+    left, right = max(0, u-span), min(width, u+span+1)
+    top, bottom = max(0, v-span), min(height, v+span+1)
+    dy, dx = np.ogrid[top-v:bottom-v, left-u:right-u]
+    rho2 = (dx**2 + dy**2) / float(radius**2)
+    z = depth[top:bottom, left:right].astype(float) * (1000 * camera.depth_scale)
+    inside = (rho2 <= 0.72**2) & (z > 0)
+    ring = (rho2 >= 1.15**2) & (rho2 <= 1.55**2) & (z > 0)
+    ray = np.asarray(camera.deproject_to_3d(u, v, 1.0), dtype=float)
+    if not np.all(np.isfinite(ray)) or np.linalg.norm(ray) < 0.5:
+        return None, "Invalid camera ray"
+    unit = ray / np.linalg.norm(ray)
+    # Convert each sample's axial depth to height relative to the camera.
+    axial_height = (ray @ base_up + dx * base_up[0] / camera.intrinsics.fx
+                   + dy * base_up[1] / camera.intrinsics.fy)
+    table_z = None
+    if np.count_nonzero(ring) >= max(16, 0.15 * np.pi * radius**2):
+        levels = (z * axial_height)[ring]
+        table = np.median(levels)
+        if np.percentile(np.abs(levels-table), 75) <= 8 and ray @ base_up < -0.5:
+            table_z = (table + BALL_RADIUS) / (ray @ base_up)
+            # Exclude table returns leaking through the color silhouette.
+            inside &= (z * axial_height - table) > BALL_RADIUS * 0.8
+
+    if table_z is None:
+        # Without a reliable table reference, require curvature across the face.
+        core = z[(rho2 < 0.25**2) & (z > 0)]
+        rim = z[(rho2 > 0.65**2) & (rho2 < 0.83**2) & (z > 0)]
+        if min(core.size, rim.size) < 8 or not 4 <= np.median(rim)-np.median(core) <= 20:
+            return None, "Need reliable table depth or curved ball surface"
+
+    # At the edge of the inner disk the sphere is deeper than at its front.
+    # Convert each surface return to an estimate of the axial center depth.
+    center_z = z[inside] + BALL_RADIUS * unit[2] * np.sqrt(1-rho2[inside])
+    if table_z is not None:
+        center_z = center_z[np.abs(center_z-table_z) <= 14]
+    if center_z.size < max(8, 0.025 * np.pi * radius**2):
+        reason = "Too few ball depth pixels"
+        if table_z is not None:
+            reason += f" | table predicts center {table_z:.0f} mm"
+        return None, reason
+    median = np.median(center_z)
+    if np.percentile(np.abs(center_z-median), 75) > 7:
+        return None, "Ball depth inconsistent"
+    physical_radius = radius * median / camera.intrinsics.fx
+    if not 0.65 * BALL_RADIUS <= physical_radius <= 1.35 * BALL_RADIUS:
+        return None, f"Depth/size mismatch: radius {physical_radius:.0f} mm"
+    return ray * median, ""
+
+
+def detect_ball(image, depth, camera, base_up):
     """Outline image circles in amber and select one with tennis-ball size and depth."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
+    enhanced = CONTRAST.apply(gray)
+    blurred = cv2.GaussianBlur(enhanced, (5, 5), 1.2)
     circles = cv2.HoughCircles(
         blurred, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
         param1=60, param2=24, minRadius=6, maxRadius=min(gray.shape) // 2,
@@ -41,22 +96,9 @@ def detect_ball(image, depth, camera):
         cv2.circle(image, (u, v), radius, (0, 180, 255), 1, cv2.LINE_AA)
         if min(u, v, gray.shape[1]-1-u, gray.shape[0]-1-v) < radius-1:
             continue
-        half = max(2, round(radius * 0.32))
-        patch = depth[v-half:v+half+1, u-half:u+half+1]
-        yy, xx = np.ogrid[-half:half+1, -half:half+1]
-        valid = patch[(xx*xx + yy*yy <= half*half) & (patch > 0)]
-        reason = "Circle found: insufficient valid depth"
-        if valid.size < max(6, 0.20 * np.pi * half**2):
-            continue
-        z = float(np.median(valid)) * camera.depth_scale
-        surface = np.asarray(camera.deproject_to_3d(u, v, z)) * 1000
-        if not np.all(np.isfinite(surface)) or z <= 0:
-            continue
-        center = surface + BALL_RADIUS * surface / np.linalg.norm(surface)
-        apparent_radius = radius * center[2] / camera.intrinsics.fx
-        reason = f"Object radius {apparent_radius:.0f} mm: outside tennis-ball range"
-        if 0.65 * BALL_RADIUS <= apparent_radius <= 1.35 * BALL_RADIUS:
-            candidates.append((center, (u, v), round(radius)))
+        center, reason = ball_center_from_depth(depth, camera, u, v, radius, base_up)
+        if center is not None:
+            candidates.append((center, (u, v), radius))
     if len(candidates) == 1:
         return candidates[0], ""
     return None, "Multiple ball candidates" if candidates else reason
@@ -197,7 +239,7 @@ def track(arm, camera, mount_rpy, pose, tool_radius):
         if not color or not depth:
             continue
         image = np.asanyarray(color.get_data()).copy()
-        found, reason = detect_ball(image, np.asanyarray(depth.get_data()), camera)
+        found, reason = detect_ball(image, np.asanyarray(depth.get_data()), camera, rotation[2])
         cx = (camera.width - 1) // 2
         for x in (cx - DEADBAND_PX, cx + DEADBAND_PX):
             cv2.line(image, (x, 0), (x, camera.height-1), (255, 180, 0), 1)
@@ -206,6 +248,8 @@ def track(arm, camera, mount_rpy, pose, tool_radius):
             continue
         center, pixel, radius = found
         cv2.circle(image, pixel, radius, (0, 255, 0), 2)
+        cv2.putText(image, f"Ball center Z: {center[2]:.0f} mm (camera)",
+                    (10, 54), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
         if samples and stamp - samples[-1][0] > MAX_SAMPLE_GAP:
             samples.clear()
         samples.append((stamp, origin + rotation @ center))
