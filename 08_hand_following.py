@@ -25,7 +25,7 @@ except ImportError as exc:
         "'python -m pip install -r requirements.txt'."
     ) from exc
 
-from config import CAMERA_MOUNT_XYZ_MM, WORKSPACE_LIMITS
+from config import CAMERA_MOUNT_XYZ_MM, FAST_TCP_SPEED, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -37,8 +37,6 @@ except (ImportError, OSError):
 
 # Tracking parameters (mm unless noted).
 HAND_HEIGHT_ABOVE_MM = 200.0
-MIN_FOLLOW_TCP_SPEED = 24.0
-FOLLOW_TCP_SPEED = 120.0
 SLOW_TCP_SPEED = 40.0
 SLOWDOWN_MARGIN_MM = 50.0
 # D435i can return usable close-range samples below the 200 mm follow height.
@@ -394,37 +392,9 @@ def limit_target_step(current_xyz, goal_xyz, max_step_mm):
     return current + delta
 
 
-def image_error_to_edge_ratio(pixel_error, width, height, image_center):
-    """Normalize marker distance so any image edge maps to 1.0."""
-    error = np.asarray(pixel_error, dtype=float).reshape(2)
-    distance = float(np.linalg.norm(error))
-    if distance <= 1e-9:
-        return 0.0
-    direction = error / distance
-    cx, cy = float(image_center[0]), float(image_center[1])
-    edge_scales = []
-    if direction[0] > 1e-9:
-        edge_scales.append((width - 1 - cx) / direction[0])
-    elif direction[0] < -1e-9:
-        edge_scales.append((0.0 - cx) / direction[0])
-    if direction[1] > 1e-9:
-        edge_scales.append((height - 1 - cy) / direction[1])
-    elif direction[1] < -1e-9:
-        edge_scales.append((0.0 - cy) / direction[1])
-    if not edge_scales:
-        return 0.0
-    edge_distance = min(value for value in edge_scales if value >= 0.0)
-    return float(np.clip(distance / max(edge_distance, 1e-9), 0.0, 1.0))
-
-
-def speed_for_target(target_xyz, pixel_error, width, height, image_center):
-    """Ramp speed from image center to edge, capped near workspace boundaries."""
-    edge_ratio = image_error_to_edge_ratio(
-        pixel_error, width, height, image_center
-    )
-    speed = MIN_FOLLOW_TCP_SPEED + edge_ratio * (
-        FOLLOW_TCP_SPEED - MIN_FOLLOW_TCP_SPEED
-    )
+def speed_for_target(target_xyz):
+    """Use the configured fast TCP speed, with the workspace-edge cap."""
+    speed = FAST_TCP_SPEED
     x, y, z = target_xyz
     margins = (
         x - WORKSPACE_LIMITS["x_min"], WORKSPACE_LIMITS["x_max"] - x,
@@ -904,7 +874,7 @@ def main():
             status = "Show palm to camera"
             depth_m = 0.0
             hand_measurement_valid = False
-            servo_speed = MIN_FOLLOW_TCP_SPEED
+            servo_speed = SLOW_TCP_SPEED
             marker_offset_debug = "Marker offset px: not detected"
             tcp_error_debug = "TCP correction mm: --"
 
@@ -1014,13 +984,7 @@ def main():
                         elif np.linalg.norm(desired_delta) <= TARGET_DEADZONE_MM:
                             status = "At target"
                         else:
-                            servo_speed = speed_for_target(
-                                tcp_goal[:3],
-                                filtered_error,
-                                width,
-                                height,
-                                (intrinsics.ppx, intrinsics.ppy),
-                            )
+                            servo_speed = speed_for_target(tcp_goal[:3])
                             elapsed = time.monotonic() - last_servo_command_at
                             update_dt = min(
                                 max(elapsed, MIN_SERVO_UPDATE_DT_S),

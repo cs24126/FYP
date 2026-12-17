@@ -207,7 +207,7 @@ Behavior:
 - Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
 - Uses the configured camera optical-center position in TCP coordinates `[80, 0, 100]` mm
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
-- Tracking speed ramps from **24 mm/s at image center to 120 mm/s at an image edge**; within 50 mm of a workspace limit it is capped at 40 mm/s
+- Active tracking requests **200 mm/s** across the image, with a **40 mm/s** cap within 50 mm of a workspace limit.
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
 - Uses xArm Cartesian servo mode and streams a bounded target every camera frame, including while the arm is moving, instead of stop/start position commands
 - Hand position is median-filtered and each streamed step is rate-limited; the measured TCP pose is refreshed every frame
@@ -232,7 +232,7 @@ python 08_hand_following.py
 
 ## Servo-Guided Cube Pick and Place with the Vacuum Gripper
 
-`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; servo speed increases with marker distance from image center and is fastest at the edge. After a stable centered target, the TCP aligns horizontally with the camera using the mount offset rotated into base coordinates, then moves **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
+`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; tracking requests the configured fast TCP speed throughout the image, with the same boundary cap as `08`. After a stable centered target, the TCP aligns horizontally with the camera using the mount offset rotated into base coordinates, then moves **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
 
 The cyan cross marks the servo center, the blue trail shows recent cube observations, and the yellow line joins the cube to the center. The servo limits acceleration during tracking. On a missed detection or invalid depth the arm holds and searches for the cube for up to 30 seconds.
 
@@ -244,7 +244,7 @@ python 10_vision_guided_pick_and_place_servo.py
 
 ## Tennis-ball centering
 
-Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and verify `CAMERA_MOUNT_XYZ_MM` in `config.py`. The down-facing camera uses a mount rotation of (0, 0, 0) degrees relative to the gripper TCP. The D435i supplies the intrinsics directly, so tutorial 11 skips the checkerboard workflow. The tracker assumes a 12 mm pusher radius. If the horizontal radius at ball-center height differs, set `TENNIS_PUSHER_RADIUS_MM` in `config.py` or override it with `--tool-radius-mm`. The ball center and the entire stroke must be reachable above the configured Z floor.
+Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and verify `CAMERA_MOUNT_XYZ_MM` in `config.py`. The down-facing camera uses a mount rotation of (0, 0, 0) degrees relative to the gripper TCP. The D435i supplies the intrinsics directly, so tutorial 11 skips the checkerboard workflow. The tracker assumes a 12 mm pusher radius. If the horizontal radius at ball-center height differs, set `TENNIS_PUSHER_RADIUS_MM` in `config.py`. Launch the script without a radius argument. The ball center and the entire stroke must be reachable above the configured Z floor.
 
 Run from the project directory.
 

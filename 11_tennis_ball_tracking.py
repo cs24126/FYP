@@ -221,8 +221,8 @@ def track(arm, camera, mount_rpy, pose, tool_radius):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool-radius-mm", type=float, default=TENNIS_PUSHER_RADIUS_MM,
-                        help="measured horizontal radius of the pusher about the configured TCP")
+    parser.add_argument("--tool-radius-mm", type=float, nargs="?", const=TENNIS_PUSHER_RADIUS_MM,
+                        default=TENNIS_PUSHER_RADIUS_MM, help=argparse.SUPPRESS)
     parser.add_argument("--mount-rpy-deg", nargs=3, type=float, metavar=("ROLL", "PITCH", "YAW"),
                         default=CAMERA_MOUNT_RPY_DEG, help="camera optical frame orientation in TCP coordinates")
     args = parser.parse_args()

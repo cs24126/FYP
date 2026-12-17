@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 
 from camera_calibration import rpy_to_matrix
-from config import CAMERA_MOUNT_XYZ_MM, JOINT_READY_POSE, WORKSPACE_LIMITS
+from config import CAMERA_MOUNT_XYZ_MM, FAST_TCP_SPEED, JOINT_READY_POSE, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -220,7 +220,7 @@ def execute_pick_and_place(arm, tracking_pose):
         f"[PICK] Aligning TCP to camera XY {approach[:2].round(1).tolist()} mm, "
         f"then base Z {ACQUIRE_Z_OFFSET_MM:.0f} mm."
     )
-    move_tcp(arm, approach, speed=40.0, acceleration=400.0)
+    move_tcp(arm, approach, speed=FAST_TCP_SPEED, acceleration=400.0)
     move_tcp(arm, acquire, speed=30.0, acceleration=300.0)
 
     print("[PICK] Activating vacuum.")
@@ -228,14 +228,14 @@ def execute_pick_and_place(arm, tracking_pose):
     time.sleep(0.5)
 
     print("[PICK] Lifting to acquisition approach.")
-    move_tcp(arm, retreat, speed=40.0, acceleration=400.0)
-    move_tcp(arm, place_approach, speed=70.0, acceleration=600.0)
+    move_tcp(arm, retreat, speed=FAST_TCP_SPEED, acceleration=400.0)
+    move_tcp(arm, place_approach, speed=FAST_TCP_SPEED, acceleration=600.0)
     move_tcp(arm, place_target, speed=30.0, acceleration=300.0)
 
     print("[PLACE] Releasing vacuum.")
     activate_vacuum(arm, False)
     time.sleep(0.5)
-    move_tcp(arm, place_approach, speed=40.0, acceleration=400.0)
+    move_tcp(arm, place_approach, speed=FAST_TCP_SPEED, acceleration=400.0)
 
     result = arm.set_servo_angle(
         angle=JOINT_READY_POSE, speed=50.0, wait=True
@@ -378,7 +378,7 @@ def main():
             if not within_workspace(tcp_pose):
                 raise RuntimeError("Measured TCP pose left WORKSPACE_LIMITS")
             servo_target = tcp_pose.copy()
-            servo_speed = helpers.MIN_FOLLOW_TCP_SPEED
+            servo_speed = SLOW_TCP_SPEED
             status = f"Squares: {len(squares)} | waiting for target"
 
             if pixel is not None and TARGET_DEPTH_MIN_M <= depth_m <= TARGET_DEPTH_MAX_M:
@@ -474,13 +474,7 @@ def main():
                     elif not within_workspace(tcp_goal):
                         status = "TCP target outside workspace; holding"
                     elif np.linalg.norm(desired_delta) > helpers.TARGET_DEADZONE_MM:
-                        servo_speed = helpers.speed_for_target(
-                            tcp_goal[:3],
-                            pixel_error,
-                            width,
-                            height,
-                            (intrinsics.ppx, intrinsics.ppy),
-                        )
+                        servo_speed = helpers.speed_for_target(tcp_goal[:3])
                         elapsed = time.monotonic() - last_servo_command_at
                         update_dt = min(
                             max(elapsed, MIN_SERVO_UPDATE_DT_S),
