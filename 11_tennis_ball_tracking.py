@@ -233,7 +233,8 @@ def main():
     camera = import_module("06_realsense_depth_measurement").RealSenseSquareDetector()
     arm = None
     try:
-        camera.initialize_camera(compare_saved_profile=False)
+        camera.compare_saved_profile = False
+        camera.initialize_camera()
         arm = connect_robot()
         if isinstance(arm, MockXArmAPI):
             raise RuntimeError("Live ball tracking requires a physical xArm. Check USE_MOCK and XARM_IP.")

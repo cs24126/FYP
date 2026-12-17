@@ -207,7 +207,7 @@ Behavior:
 - Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
 - Uses the configured camera optical-center position in TCP coordinates `[80, 0, 100]` mm
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
-- Active tracking requests **200 mm/s** across the image, with a **40 mm/s** cap within 50 mm of a workspace limit.
+- Active tracking requests 2 mm/s per millimeter of remaining TCP correction, up to 120 mm/s. Within 50 mm of a workspace limit, the cap is 40 mm/s.
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
 - Uses xArm Cartesian servo mode and streams a bounded target every camera frame, including while the arm is moving, instead of stop/start position commands
 - Hand position is median-filtered and each streamed step is rate-limited; the measured TCP pose is refreshed every frame
@@ -232,7 +232,7 @@ python 08_hand_following.py
 
 ## Servo-Guided Cube Pick and Place with the Vacuum Gripper
 
-`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; tracking requests the configured fast TCP speed throughout the image, with the same boundary cap as `08`. After a stable centered target, the TCP aligns horizontally with the camera using the mount offset rotated into base coordinates, then moves **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
+`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; tracking uses the same distance-based speed gradient and boundary cap as `08`. After a stable centered target, the TCP aligns horizontally with the camera using the mount offset rotated into base coordinates, then moves **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
 
 The cyan cross marks the servo center, the blue trail shows recent cube observations, and the yellow line joins the cube to the center. The servo limits acceleration during tracking. On a missed detection or invalid depth the arm holds and searches for the cube for up to 30 seconds.
 

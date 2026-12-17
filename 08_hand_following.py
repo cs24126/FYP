@@ -25,7 +25,7 @@ except ImportError as exc:
         "'python -m pip install -r requirements.txt'."
     ) from exc
 
-from config import CAMERA_MOUNT_XYZ_MM, FAST_TCP_SPEED, WORKSPACE_LIMITS
+from config import CAMERA_MOUNT_XYZ_MM, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -37,6 +37,8 @@ except (ImportError, OSError):
 
 # Tracking parameters (mm unless noted).
 HAND_HEIGHT_ABOVE_MM = 200.0
+MAX_TRACK_SPEED_MM_S = 120.0
+TRACK_SPEED_PER_MM = 2.0  # mm/s per mm of requested TCP correction
 SLOW_TCP_SPEED = 40.0
 SLOWDOWN_MARGIN_MM = 50.0
 # D435i can return usable close-range samples below the 200 mm follow height.
@@ -392,9 +394,9 @@ def limit_target_step(current_xyz, goal_xyz, max_step_mm):
     return current + delta
 
 
-def speed_for_target(target_xyz):
-    """Use the configured fast TCP speed, with the workspace-edge cap."""
-    speed = FAST_TCP_SPEED
+def speed_for_target(target_xyz, correction_mm):
+    """Slow continuously as the remaining XYZ correction shrinks."""
+    speed = min(MAX_TRACK_SPEED_MM_S, TRACK_SPEED_PER_MM * np.linalg.norm(correction_mm))
     x, y, z = target_xyz
     margins = (
         x - WORKSPACE_LIMITS["x_min"], WORKSPACE_LIMITS["x_max"] - x,
@@ -984,7 +986,7 @@ def main():
                         elif np.linalg.norm(desired_delta) <= TARGET_DEADZONE_MM:
                             status = "At target"
                         else:
-                            servo_speed = speed_for_target(tcp_goal[:3])
+                            servo_speed = speed_for_target(tcp_goal[:3], desired_delta)
                             elapsed = time.monotonic() - last_servo_command_at
                             update_dt = min(
                                 max(elapsed, MIN_SERVO_UPDATE_DT_S),

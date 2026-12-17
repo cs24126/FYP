@@ -30,6 +30,7 @@ class RealSenseSquareDetector:
         self.height = height
         self.fps = fps
 
+        self.compare_saved_profile = True
         self.pipeline = None
         self.align = None
         self.depth_scale = 0.001  # Default D435 depth scale: 1 unit = 1mm
@@ -43,7 +44,7 @@ class RealSenseSquareDetector:
         self.temporal_filter = None
         self.hole_filling = None
 
-    def initialize_camera(self, compare_saved_profile=True):
+    def initialize_camera(self, compare_saved_profile=None):
         """Initializes and starts the RealSense D435 pipeline with aligned color & depth."""
         if rs is None:
             raise ImportError(
@@ -75,6 +76,8 @@ class RealSenseSquareDetector:
         self.intrinsics = color_stream.get_intrinsics()
         print(f"[INFO] Camera Intrinsics: fx={self.intrinsics.fx:.1f}, fy={self.intrinsics.fy:.1f}, ppx={self.intrinsics.ppx:.1f}, ppy={self.intrinsics.ppy:.1f}")
 
+        if compare_saved_profile is None:
+            compare_saved_profile = self.compare_saved_profile
         try:
             calibration = load_camera_calibration() if compare_saved_profile else None
             if calibration is None:

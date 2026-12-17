@@ -37,9 +37,11 @@ TARGET_DEPTH_MIN_M = 0.10
 TARGET_DEPTH_MAX_M = 2.0
 
 # Vertical acquisition stroke in robot-base mm.
+ACQUIRE_X_OFFSET_MM = 60.0
+ACQUIRE_Y_OFFSET_MM = 20.0
 ACQUIRE_Z_OFFSET_MM = -200.0
 
-PLACE_BIN_XYZ = (300.0, -200.0, 150.0)
+PLACE_BIN_XYZ = (300.0, -200.0, 70.0)
 PLACE_CLEARANCE_MM = 60.0
 
 SLOW_TCP_SPEED = 40.0
@@ -182,6 +184,8 @@ def validate_pick_place_waypoints(tracking_pose):
     offset_base = rpy_to_matrix(*approach[3:]) @ CAMERA_MOUNT_XYZ_MM
     approach[:2] += offset_base[:2]
     acquire = approach.copy()
+    acquire[0] += ACQUIRE_X_OFFSET_MM
+    acquire[1] += ACQUIRE_Y_OFFSET_MM
     acquire[2] += ACQUIRE_Z_OFFSET_MM
     retreat = approach.copy()
 
@@ -473,8 +477,8 @@ def main():
                         status = "Camera target outside workspace; holding"
                     elif not within_workspace(tcp_goal):
                         status = "TCP target outside workspace; holding"
-                    elif np.linalg.norm(desired_delta) > helpers.TARGET_DEADZONE_MM:
-                        servo_speed = helpers.speed_for_target(tcp_goal[:3])
+                    elif not (centered and height_reached):
+                        servo_speed = helpers.speed_for_target(tcp_goal[:3], desired_delta)
                         elapsed = time.monotonic() - last_servo_command_at
                         update_dt = min(
                             max(elapsed, MIN_SERVO_UPDATE_DT_S),
@@ -483,13 +487,15 @@ def main():
                         desired_velocity = helpers.limit_target_step(
                             np.zeros(3), desired_delta / update_dt, servo_speed
                         )
+                        # Drop residual velocity on axes that have crossed the target.
+                        velocity[velocity * desired_velocity <= 0] = 0.0
                         velocity = helpers.limit_target_step(
                             velocity, desired_velocity, TRACK_ACCEL_MM_S2 * update_dt
                         )
                         velocity = helpers.limit_target_step(np.zeros(3), velocity, servo_speed)
-                        command_xyz = helpers.limit_target_step(
-                            tcp_pose[:3], tcp_pose[:3] + velocity * update_dt, np.linalg.norm(desired_delta)
-                        )
+                        step = np.clip(velocity * update_dt, np.minimum(0, desired_delta),
+                                       np.maximum(0, desired_delta))
+                        command_xyz = tcp_pose[:3] + step
                         if within_workspace(command_xyz):
                             servo_target = np.concatenate(
                                 (command_xyz, tcp_pose[3:6])
