@@ -176,7 +176,7 @@ P_tcp  = R_TCP_CAM * P_camera + T_TCP_CAM
 P_base = R_base_tcp * P_tcp + T_base_tcp
 ```
 
-`09_eye_in_hand_calibration.py` estimates `R_TCP_CAM` and `T_TCP_CAM` from a stationary checkerboard and varied robot TCP poses, then saves them to `camera_calibration.json`. `07` requires that confirmed calibration. `08` is independent of `09`: it measures its own pixel-to-motion Jacobian and camera viewing ray, then saves them to `hand_following_config.json`. It also uses the known camera mount translation `[50, 0, 100]` mm from `08_hand_following.py`.
+`09_eye_in_hand_calibration.py` estimates `R_TCP_CAM` and `T_TCP_CAM` from a stationary checkerboard and varied robot TCP poses, then saves them to `camera_calibration.json`. `07` requires that confirmed calibration. `08` is independent of `09`: it measures its own pixel-to-motion Jacobian and camera viewing ray, then saves them to `hand_following_config.json`. It also uses the known camera mount translation `[80, 0, 100]` mm from `config.py`.
 
 Recommended checkerboard: **9 x 6 inner corners**, with **25 mm square sides**. The printed board is 10 x 7 squares, about 250 x 175 mm overall. Measure the actual square side accurately. Fix the board to the table/base, keep it stationary, and capture at least 10 poses, preferably 15-20, with varied TCP rotations. The prompt recommends starting about 0.4-0.7 m from the camera; also move the board across the image, including off-center areas.
 
@@ -205,7 +205,7 @@ Behavior:
 - Waits for five stable detections, then follows at a **200 mm camera-center-to-palm vertical offset**
 - On first run, requires the operator to type `CALIBRATE`; the arm makes slow, workspace-checked **±8 mm X/Y/Z probes** while the hand remains still
 - Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
-- Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm
+- Uses the configured camera optical-center position in TCP coordinates `[80, 0, 100]` mm
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
 - Tracking speed ramps from **24 mm/s at image center to 120 mm/s at an image edge**; within 50 mm of a workspace limit it is capped at 40 mm/s
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
@@ -232,7 +232,7 @@ python 08_hand_following.py
 
 ## Servo-Guided Cube Pick and Place with the Vacuum Gripper
 
-`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; servo speed increases with marker distance from image center and is fastest at the edge. After a stable centered target, the TCP moves **+50 mm in base X**, then **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
+`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; servo speed increases with marker distance from image center and is fastest at the edge. After a stable centered target, the TCP aligns horizontally with the camera using the mount offset rotated into base coordinates, then moves **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
 
 The cyan cross marks the servo center, the blue trail shows recent cube observations, and the yellow line joins the cube to the center. The servo limits acceleration during tracking. On a missed detection or invalid depth the arm holds and searches for the cube for up to 30 seconds.
 
@@ -244,12 +244,12 @@ python 10_vision_guided_pick_and_place_servo.py
 
 ## Tennis-ball centering
 
-Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and verify `CAMERA_MOUNT_XYZ_MM` in `config.py`. Enter the bracket orientation in `CAMERA_MOUNT_RPY_DEG` or pass `--mount-rpy-deg ROLL PITCH YAW`. These angles rotate camera optical axes (right, down, forward) into TCP coordinates. The D435i supplies the intrinsics directly, so tutorial 11 skips the checkerboard workflow. Measure the pusher's horizontal radius at ball-center height. The ball center and the entire stroke must be reachable above the configured Z floor.
+Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and verify `CAMERA_MOUNT_XYZ_MM` in `config.py`. The down-facing camera uses a mount rotation of (0, 0, 0) degrees relative to the gripper TCP. The D435i supplies the intrinsics directly, so tutorial 11 skips the checkerboard workflow. The tracker assumes a 12 mm pusher radius. If the horizontal radius at ball-center height differs, set `TENNIS_PUSHER_RADIUS_MM` in `config.py` or override it with `--tool-radius-mm`. The ball center and the entire stroke must be reachable above the configured Z floor.
 
-Run the following from the project directory, substituting your measured radius for the example value of 12 mm.
+Run from the project directory.
 
 ```powershell
-python 11_tennis_ball_tracking.py --tool-radius-mm 12
+python 11_tennis_ball_tracking.py
 ```
 
 The two vertical lines mark the horizontal center band in the ready-pose view. After two seconds of continuous detections, the tracker fits a rolling velocity and predicts the ball position at contact. It approaches from the outside, advances 5 mm past estimated first contact at 25 mm/s, lifts, and returns to the observation pose. Free-space motion requests 200 mm/s. Each stroke starts with fresh observations. The fit assumes nearly constant velocity until contact. Bounces, changing speed, tool geometry, and rolling friction affect the actual displacement. Press Q or Esc in the preview, or Ctrl+C in the terminal, to stop.

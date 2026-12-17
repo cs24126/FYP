@@ -7,7 +7,7 @@ hand_following_config.json. No 09 checkerboard calibration or depth calibration
 is used.
 
 After the square marker is centered and the camera is at its 200 mm base-Z
-approach height, the TCP moves +50 mm in base X, then -200 mm in base Z to
+approach height, the TCP moves under the camera, then -200 mm in base Z to
 pick up the cube with suction. The vacuum gripper holds the cube during
 transfer and releases it at the bin.
 """
@@ -19,7 +19,8 @@ import time
 import cv2
 import numpy as np
 
-from config import JOINT_READY_POSE, WORKSPACE_LIMITS
+from camera_calibration import rpy_to_matrix
+from config import CAMERA_MOUNT_XYZ_MM, JOINT_READY_POSE, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -35,8 +36,7 @@ TARGET_HEIGHT_TOLERANCE_MM = 12.0
 TARGET_DEPTH_MIN_M = 0.10
 TARGET_DEPTH_MAX_M = 2.0
 
-# Acquisition displacement from the visual-servo reached pose, in robot-base mm.
-ACQUIRE_X_OFFSET_MM = 50.0
+# Vertical acquisition stroke in robot-base mm.
 ACQUIRE_Z_OFFSET_MM = -200.0
 
 PLACE_BIN_XYZ = (300.0, -200.0, 150.0)
@@ -177,9 +177,10 @@ def verify_vacuum_off(arm):
 
 
 def validate_pick_place_waypoints(tracking_pose):
-    """Preflight every waypoint, including the requested +50/-200 acquisition."""
+    """Align the TCP below the camera optical center and preflight all waypoints."""
     approach = np.asarray(tracking_pose, dtype=float).copy()
-    approach[0] += ACQUIRE_X_OFFSET_MM
+    offset_base = rpy_to_matrix(*approach[3:]) @ CAMERA_MOUNT_XYZ_MM
+    approach[:2] += offset_base[:2]
     acquire = approach.copy()
     acquire[2] += ACQUIRE_Z_OFFSET_MM
     retreat = approach.copy()
@@ -216,7 +217,7 @@ def execute_pick_and_place(arm, tracking_pose):
     )
 
     print(
-        f"[PICK] Reached target; moving base X +{ACQUIRE_X_OFFSET_MM:.0f} mm, "
+        f"[PICK] Aligning TCP to camera XY {approach[:2].round(1).tolist()} mm, "
         f"then base Z {ACQUIRE_Z_OFFSET_MM:.0f} mm."
     )
     move_tcp(arm, approach, speed=40.0, acceleration=400.0)
@@ -310,7 +311,7 @@ def main():
         )
         print("[SAFETY] The target must be centered at the 200 mm camera height.")
         print(
-            f"[SAFETY] Acquisition move is base X +{ACQUIRE_X_OFFSET_MM:.0f} mm, "
+            f"[SAFETY] Aligning TCP using camera mount {CAMERA_MOUNT_XYZ_MM} mm, "
             f"then base Z {ACQUIRE_Z_OFFSET_MM:.0f} mm."
         )
         print("[SAFETY] Confirm the object is safe to grasp and the path is clear.")

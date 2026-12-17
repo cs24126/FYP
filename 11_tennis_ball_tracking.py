@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from camera_calibration import rpy_to_matrix
-from config import CAMERA_MOUNT_RPY_DEG, CAMERA_MOUNT_XYZ_MM, FAST_TCP_ACC, FAST_TCP_SPEED
+from config import CAMERA_MOUNT_RPY_DEG, CAMERA_MOUNT_XYZ_MM, FAST_TCP_ACC, FAST_TCP_SPEED, TENNIS_PUSHER_RADIUS_MM
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, is_within_limits, safe_shutdown
 
@@ -221,7 +221,7 @@ def track(arm, camera, mount_rpy, pose, tool_radius):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool-radius-mm", type=float, required=True,
+    parser.add_argument("--tool-radius-mm", type=float, default=TENNIS_PUSHER_RADIUS_MM,
                         help="measured horizontal radius of the pusher about the configured TCP")
     parser.add_argument("--mount-rpy-deg", nargs=3, type=float, metavar=("ROLL", "PITCH", "YAW"),
                         default=CAMERA_MOUNT_RPY_DEG, help="camera optical frame orientation in TCP coordinates")

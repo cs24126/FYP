@@ -59,7 +59,6 @@ INITIAL_STABILITY_DEPTH_M = 0.06
 HAND_RETURN_TIMEOUT_S = 30.0
 
 # Camera optical-center position in the configured robot TCP frame.
-# Based on the supplied mount offset: x=50 mm, z=100 mm from the TCP.
 T_TCP_CAM_MM = np.array(CAMERA_MOUNT_XYZ_MM, dtype=float)
 
 HAND_FOLLOWING_CONFIG = Path(__file__).with_name("hand_following_config.json")
