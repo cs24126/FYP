@@ -25,7 +25,7 @@ except ImportError as exc:
         "'python -m pip install -r requirements.txt'."
     ) from exc
 
-from config import WORKSPACE_LIMITS
+from config import CAMERA_MOUNT_XYZ_MM, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -37,9 +37,9 @@ except (ImportError, OSError):
 
 # Tracking parameters (mm unless noted).
 HAND_HEIGHT_ABOVE_MM = 200.0
-MIN_FOLLOW_TCP_SPEED = 12.0
-FOLLOW_TCP_SPEED = 60.0
-SLOW_TCP_SPEED = 20.0
+MIN_FOLLOW_TCP_SPEED = 24.0
+FOLLOW_TCP_SPEED = 120.0
+SLOW_TCP_SPEED = 40.0
 SLOWDOWN_MARGIN_MM = 50.0
 # D435i can return usable close-range samples below the 200 mm follow height.
 # The robust patch rejects zero/out-of-range pixels; if it still has no depth,
@@ -60,7 +60,7 @@ HAND_RETURN_TIMEOUT_S = 30.0
 
 # Camera optical-center position in the configured robot TCP frame.
 # Based on the supplied mount offset: x=50 mm, z=100 mm from the TCP.
-T_TCP_CAM_MM = np.array([50.0, 0.0, 100.0], dtype=float)
+T_TCP_CAM_MM = np.array(CAMERA_MOUNT_XYZ_MM, dtype=float)
 
 HAND_FOLLOWING_CONFIG = Path(__file__).with_name("hand_following_config.json")
 CALIBRATION_STEP_MM = 8.0

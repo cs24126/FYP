@@ -7,8 +7,8 @@ import time
 import cv2
 import numpy as np
 
-from camera_calibration import compare_color_intrinsics, load_eye_in_hand_calibration, rpy_to_matrix
-from config import FAST_TCP_ACC, FAST_TCP_SPEED
+from camera_calibration import rpy_to_matrix
+from config import CAMERA_MOUNT_RPY_DEG, CAMERA_MOUNT_XYZ_MM, FAST_TCP_ACC, FAST_TCP_SPEED
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, is_within_limits, safe_shutdown
 
@@ -155,11 +155,11 @@ def move(arm, point, angles, image, status, gentle=False):
     raise RuntimeError(f"Timed out during {status}")
 
 
-def track(arm, camera, calibration, pose, tool_radius):
+def track(arm, camera, mount_rpy, pose, tool_radius):
     home, angles = pose[:3], pose[3:]
     tcp_rotation = rpy_to_matrix(*angles)
-    rotation = tcp_rotation @ calibration[0]
-    origin = home + tcp_rotation @ calibration[1]
+    rotation = tcp_rotation @ rpy_to_matrix(*mount_rpy)
+    origin = home + tcp_rotation @ CAMERA_MOUNT_XYZ_MM
     samples = deque()
     cv2.namedWindow(WINDOW)
     while True:
@@ -223,20 +223,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tool-radius-mm", type=float, required=True,
                         help="measured horizontal radius of the pusher about the configured TCP")
+    parser.add_argument("--mount-rpy-deg", nargs=3, type=float, metavar=("ROLL", "PITCH", "YAW"),
+                        default=CAMERA_MOUNT_RPY_DEG, help="camera optical frame orientation in TCP coordinates")
     args = parser.parse_args()
+    if args.mount_rpy_deg is None or np.shape(args.mount_rpy_deg) != (3,) or not np.all(np.isfinite(args.mount_rpy_deg)):
+        parser.error("Set CAMERA_MOUNT_RPY_DEG in config.py or supply --mount-rpy-deg ROLL PITCH YAW.")
     if not np.isfinite(args.tool_radius_mm) or args.tool_radius_mm <= 0:
         parser.error("tool radius must be positive and finite")
     camera = import_module("06_realsense_depth_measurement").RealSenseSquareDetector()
     arm = None
     try:
-        calibration = load_eye_in_hand_calibration()
-        if calibration is None:
-            raise ValueError("Run 09 and confirm the eye-in-hand calibration first.")
-        camera.initialize_camera()
-        matches, message = compare_color_intrinsics(calibration[2], camera.intrinsics,
-                                                   camera.width, camera.height)
-        if not matches:
-            raise ValueError(message)
+        camera.initialize_camera(compare_saved_profile=False)
         arm = connect_robot()
         if isinstance(arm, MockXArmAPI):
             raise RuntimeError("Live ball tracking requires a physical xArm. Check USE_MOCK and XARM_IP.")
@@ -246,7 +243,7 @@ def main():
         code, pose = arm.get_position()
         if code or not is_within_limits(*pose[:3]):
             raise RuntimeError("Could not establish a ready TCP pose within the workspace.")
-        track(arm, camera, calibration, np.asarray(pose), args.tool_radius_mm)
+        track(arm, camera, args.mount_rpy_deg, np.asarray(pose), args.tool_radius_mm)
     except KeyboardInterrupt:
         print("Stopping tennis-ball tracking.")
     finally:

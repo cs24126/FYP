@@ -34,7 +34,7 @@ Most robot demos fall back to a built-in mock simulator when the robot is unreac
 | `07_vision_guided_pick_and_place.py` | Live square detection, camera feedback, and autonomous suction pick-and-place |
 | `08_hand_following.py` | Real-time hand tracking and constant-height following (MediaPipe Tasks backend) |
 | `09_eye_in_hand_calibration.py` | Interactive checkerboard eye-in-hand calibration |
-| `10_vision_guided_pick_and_place_servo.py` | New square pick-and-place variant using the saved visual-servo Jacobian; leaves `07` unchanged |
+| `10_vision_guided_pick_and_place_servo.py` | White-cube pick-and-place using visual servoing and the xArm 6 vacuum gripper |
 | `11_tennis_ball_tracking.py` | Predictive horizontal tennis-ball centering |
 
 ## Requirements
@@ -207,7 +207,7 @@ Behavior:
 - Saves the measured Jacobian, camera ray, and camera profile in `hand_following_config.json`; later runs reuse them unless the camera profile or TCP orientation changed
 - Uses the in-file camera-to-TCP translation `[50, 0, 100]` mm
 - Preserves the current tool orientation; the target TCP pose is calculated from the desired camera-center position
-- Tracking speed ramps from **12 mm/s at image center to 60 mm/s at an image edge**; within 50 mm of a workspace limit it is capped at 20 mm/s
+- Tracking speed ramps from **24 mm/s at image center to 120 mm/s at an image edge**; within 50 mm of a workspace limit it is capped at 40 mm/s
 - Targets outside `config.WORKSPACE_LIMITS` are rejected rather than clamped
 - Uses xArm Cartesian servo mode and streams a bounded target every camera frame, including while the arm is moving, instead of stop/start position commands
 - Hand position is median-filtered and each streamed step is rate-limited; the measured TCP pose is refreshed every frame
@@ -230,9 +230,11 @@ python 08_hand_following.py
 
 `08` does not require `09` or `camera_calibration.json`; it uses live D435i intrinsics/depth, plus the saved in-file-demo Jacobian described above. It still requires the Tasks model file. The preview shows marker pixel error and TCP correction. Invalid or missing depth never generates a new motion target.
 
-## Servo-Guided Square Pick and Place
+## Servo-Guided Cube Pick and Place with the Vacuum Gripper
 
-`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; servo speed increases with marker distance from image center and is fastest at the edge. After a stable centered target, the TCP moves **+50 mm in base X**, then **-200 mm in base Z**, activates vacuum, and completes the place sequence using the same bin coordinates as `07`.
+`10_vision_guided_pick_and_place_servo.py` is a separate alternative to `07`; it does not modify or invoke the original tutorial. It requires the saved `hand_following_config.json` created by running `08`'s `CALIBRATE` step with the same camera profile and TCP orientation. The square detector and continuous Jacobian visual servo center the target at the configured 200 mm camera height; servo speed increases with marker distance from image center and is fastest at the edge. After a stable centered target, the TCP moves **+50 mm in base X**, then **-200 mm in base Z**, and turns suction on to pick up the cube. The vacuum gripper holds the cube during transfer and turns suction off at the same bin coordinates used by `07`.
+
+The cyan cross marks the servo center, the blue trail shows recent cube observations, and the yellow line joins the cube to the center. The servo limits acceleration during tracking. On a missed detection or invalid depth the arm holds and searches for the cube for up to 30 seconds.
 
 Run it with the physical xArm and D435i connected:
 
@@ -242,7 +244,7 @@ python 10_vision_guided_pick_and_place_servo.py
 
 ## Tennis-ball centering
 
-Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and run `09` with that same TCP and camera mounting. Measure the pusher's horizontal radius at ball-center height. The ball center and the entire stroke must be reachable above the configured Z floor.
+Use a level, clear playing surface visible from the ready pose. The tracker assumes one yellow-green ball of approximately 67 mm diameter and a round pusher with suction off. Set the controller TCP at the center of the pusher's contact face and verify `CAMERA_MOUNT_XYZ_MM` in `config.py`. Enter the bracket orientation in `CAMERA_MOUNT_RPY_DEG` or pass `--mount-rpy-deg ROLL PITCH YAW`. These angles rotate camera optical axes (right, down, forward) into TCP coordinates. The D435i supplies the intrinsics directly, so tutorial 11 skips the checkerboard workflow. Measure the pusher's horizontal radius at ball-center height. The ball center and the entire stroke must be reachable above the configured Z floor.
 
 Run the following from the project directory, substituting your measured radius for the example value of 12 mm.
 

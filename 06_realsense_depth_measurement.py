@@ -43,7 +43,7 @@ class RealSenseSquareDetector:
         self.temporal_filter = None
         self.hole_filling = None
 
-    def initialize_camera(self):
+    def initialize_camera(self, compare_saved_profile=True):
         """Initializes and starts the RealSense D435 pipeline with aligned color & depth."""
         if rs is None:
             raise ImportError(
@@ -76,7 +76,7 @@ class RealSenseSquareDetector:
         print(f"[INFO] Camera Intrinsics: fx={self.intrinsics.fx:.1f}, fy={self.intrinsics.fy:.1f}, ppx={self.intrinsics.ppx:.1f}, ppy={self.intrinsics.ppy:.1f}")
 
         try:
-            calibration = load_camera_calibration()
+            calibration = load_camera_calibration() if compare_saved_profile else None
             if calibration is None:
                 print("[INFO] No shared camera calibration file; using live RealSense intrinsics.")
             else:

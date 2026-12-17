@@ -1,5 +1,5 @@
 """
-Example 10: Visual-servo square pick-and-place (RealSense D435i + xArm 6).
+Example 10: Visual-servo cube pick-and-place with the xArm 6 vacuum gripper and RealSense D435i.
 
 This is a new alternative to 07; 07 is intentionally left unchanged. It uses
 the pixel-to-motion Jacobian and camera viewing ray saved by 08 in
@@ -8,10 +8,11 @@ is used.
 
 After the square marker is centered and the camera is at its 200 mm base-Z
 approach height, the TCP moves +50 mm in base X, then -200 mm in base Z to
-acquire the target with the vacuum gripper, and completes the existing place
-sequence.
+pick up the cube with suction. The vacuum gripper holds the cube during
+transfer and releases it at the bin.
 """
 
+from collections import deque
 import importlib
 import time
 
@@ -41,7 +42,8 @@ ACQUIRE_Z_OFFSET_MM = -200.0
 PLACE_BIN_XYZ = (300.0, -200.0, 150.0)
 PLACE_CLEARANCE_MM = 60.0
 
-SLOW_TCP_SPEED = 20.0
+SLOW_TCP_SPEED = 40.0
+TRACK_ACCEL_MM_S2 = 650.0
 MAX_SERVO_UPDATE_DT_S = 0.05
 MIN_SERVO_UPDATE_DT_S = 0.01
 
@@ -109,19 +111,48 @@ def move_tcp(arm, target_pose, speed, acceleration=300.0):
         raise RuntimeError(f"xArm rejected Cartesian waypoint (code {result})")
 
 
-def choose_square(squares, previous_pixel=None):
-    """Choose the largest square initially, then the candidate nearest it."""
-    if not squares:
-        return None
-    if previous_pixel is None:
-        return max(squares, key=lambda square: square["area"])
-    return min(
-        squares,
-        key=lambda square: (
-            (square["centroid"][0] - previous_pixel[0]) ** 2
-            + (square["centroid"][1] - previous_pixel[1]) ** 2
-        ),
-    )
+def white_cubes(detector, image):
+    """Combine edge-based squares with filled white faces under uneven lighting."""
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (0, 0, 95), (179, 72, 255))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    candidates = detector.detect_square_objects(image, min_area=350)
+    for contour in contours:
+        area = cv2.contourArea(contour)
+        if not 350 < area < 100000:
+            continue
+        (cx, cy), sides, _ = cv2.minAreaRect(contour)
+        short, long = sorted(sides)
+        if short < 0.55 * long or area < 0.70 * short * long:
+            continue
+        polygon = cv2.approxPolyDP(contour, 0.025 * cv2.arcLength(contour, True), True)
+        if 4 <= len(polygon) <= 7:
+            candidates.append(dict(centroid=(round(cx), round(cy)), contour=polygon, area=area))
+    accepted = []
+    for candidate in sorted(candidates, key=lambda obj: -obj["area"]):
+        x, y = candidate["centroid"]
+        if not mask[y, x]:
+            continue
+        if all(np.linalg.norm(np.subtract((x, y), obj["centroid"])) > 8 for obj in accepted):
+            accepted.append(candidate)
+    return accepted
+
+
+def choose_square(squares, previous, reacquiring):
+    if previous is None:
+        return squares[0] if squares else None
+    scores = []
+    for square in squares:
+        ratio = square["area"] / previous["area"]
+        distance = np.linalg.norm(np.subtract(square["centroid"], previous["centroid"]))
+        gate = 110 if reacquiring else max(30, 0.8 * np.sqrt(previous["area"]))
+        if 0.45 <= ratio <= 2.2 and distance <= gate:
+            scores.append((distance + 20 * abs(np.log(ratio)), square))
+    if scores:
+        return min(scores, key=lambda item: item[0])[1]
+    return None
 
 
 def activate_vacuum(arm, enabled):
@@ -188,25 +219,25 @@ def execute_pick_and_place(arm, tracking_pose):
         f"[PICK] Reached target; moving base X +{ACQUIRE_X_OFFSET_MM:.0f} mm, "
         f"then base Z {ACQUIRE_Z_OFFSET_MM:.0f} mm."
     )
-    move_tcp(arm, approach, speed=20.0, acceleration=200.0)
-    move_tcp(arm, acquire, speed=15.0, acceleration=150.0)
+    move_tcp(arm, approach, speed=40.0, acceleration=400.0)
+    move_tcp(arm, acquire, speed=30.0, acceleration=300.0)
 
     print("[PICK] Activating vacuum.")
     activate_vacuum(arm, True)
     time.sleep(0.5)
 
     print("[PICK] Lifting to acquisition approach.")
-    move_tcp(arm, retreat, speed=20.0, acceleration=200.0)
-    move_tcp(arm, place_approach, speed=35.0, acceleration=300.0)
-    move_tcp(arm, place_target, speed=15.0, acceleration=150.0)
+    move_tcp(arm, retreat, speed=40.0, acceleration=400.0)
+    move_tcp(arm, place_approach, speed=70.0, acceleration=600.0)
+    move_tcp(arm, place_target, speed=30.0, acceleration=300.0)
 
     print("[PLACE] Releasing vacuum.")
     activate_vacuum(arm, False)
     time.sleep(0.5)
-    move_tcp(arm, place_approach, speed=20.0, acceleration=200.0)
+    move_tcp(arm, place_approach, speed=40.0, acceleration=400.0)
 
     result = arm.set_servo_angle(
-        angle=JOINT_READY_POSE, speed=25.0, wait=True
+        angle=JOINT_READY_POSE, speed=50.0, wait=True
     )
     if result != 0:
         raise RuntimeError(f"xArm failed to return to ready pose (code {result})")
@@ -219,7 +250,7 @@ def main():
     arm = None
 
     print("=" * 72)
-    print(" xArm 6 + RealSense D435i: Servo-Guided Pick and Place (Example 10)")
+    print(" xArm 6 + RealSense D435i: Servo-Guided Pick and Place with Vacuum Gripper (Example 10)")
     print("=" * 72)
     print("[INFO] This is a separate alternative; 07_vision_guided_pick_and_place.py is unchanged.")
 
@@ -303,9 +334,11 @@ def main():
         window_name = "Example 10 - Square Visual Servo (q/ESC to stop)"
         cv2.namedWindow(window_name, cv2.WINDOW_AUTOSIZE)
         samples = []
-        previous_pixel = None
+        previous = None
+        trail = deque(maxlen=80)
+        velocity = np.zeros(3)
+        center = (round(intrinsics.ppx), round(intrinsics.ppy))
         reached_frames = 0
-        tracking_started = False
         detection_started_at = time.monotonic()
         lost_at = None
         last_servo_command_at = time.monotonic()
@@ -316,13 +349,12 @@ def main():
             if color_image is None or depth_frame is None:
                 continue
             height, width = color_image.shape[:2]
-            squares = detector.detect_square_objects(color_image)
-            square = choose_square(squares, previous_pixel)
+            squares = white_cubes(detector, color_image)
+            square = choose_square(squares, previous, lost_at is not None)
             display = color_image.copy()
             pixel = square["centroid"] if square is not None else None
             depth_m = 0.0
             if pixel is not None:
-                previous_pixel = pixel
                 depth_m = helpers.robust_depth_at(
                     depth_frame, pixel[0], pixel[1], width, height
                 )
@@ -349,15 +381,19 @@ def main():
             status = f"Squares: {len(squares)} | waiting for target"
 
             if pixel is not None and TARGET_DEPTH_MIN_M <= depth_m <= TARGET_DEPTH_MAX_M:
+                previous = square
+                trail.append(pixel)
+                if len(trail) > 1:
+                    cv2.polylines(display, [np.asarray(trail, np.int32)], False, (255, 150, 20), 2)
+                cv2.line(display, pixel, center, (0, 220, 255), 1, cv2.LINE_AA)
                 lost_at = None
                 observation = np.array([pixel[0], pixel[1], depth_m], dtype=float)
                 samples.append(observation)
-                samples = samples[-5:]
+                samples = samples[-3:]
 
-                if len(samples) < 5:
-                    status = f"Stabilizing target: {len(samples)}/5"
+                if len(samples) < 3:
+                    status = f"Stabilizing target: {len(samples)}/3"
                 else:
-                    tracking_started = True
                     filtered = np.median(np.asarray(samples), axis=0)
                     pixel_error = np.array([
                         filtered[0] - intrinsics.ppx,
@@ -401,7 +437,9 @@ def main():
                         ) <= TARGET_HEIGHT_TOLERANCE_MM
                     )
 
-                    if centered and height_reached:
+                    raw_centered = np.hypot(pixel[0]-intrinsics.ppx, pixel[1]-intrinsics.ppy) <= TARGET_CENTER_TOLERANCE_PX
+                    raw_height_ok = abs(helpers.HAND_HEIGHT_ABOVE_MM + camera_ray_base[2]*depth_m*1000) <= TARGET_HEIGHT_TOLERANCE_MM
+                    if centered and height_reached and raw_centered and raw_height_ok:
                         reached_frames += 1
                         status = (
                             f"Target centered: {reached_frames}/"
@@ -447,10 +485,15 @@ def main():
                             max(elapsed, MIN_SERVO_UPDATE_DT_S),
                             MAX_SERVO_UPDATE_DT_S,
                         )
+                        desired_velocity = helpers.limit_target_step(
+                            np.zeros(3), desired_delta / update_dt, servo_speed
+                        )
+                        velocity = helpers.limit_target_step(
+                            velocity, desired_velocity, TRACK_ACCEL_MM_S2 * update_dt
+                        )
+                        velocity = helpers.limit_target_step(np.zeros(3), velocity, servo_speed)
                         command_xyz = helpers.limit_target_step(
-                            tcp_pose[:3],
-                            tcp_goal[:3],
-                            servo_speed * update_dt,
+                            tcp_pose[:3], tcp_pose[:3] + velocity * update_dt, np.linalg.norm(desired_delta)
                         )
                         if within_workspace(command_xyz):
                             servo_target = np.concatenate(
@@ -459,22 +502,24 @@ def main():
                         else:
                             status = "Limited target outside workspace; holding"
             else:
-                samples.clear()
+                trail.clear()
                 reached_frames = 0
-                if tracking_started:
+                if previous is not None:
                     if lost_at is None:
                         lost_at = time.monotonic()
-                    status = "Target lost/invalid depth; holding pose"
+                    status = "Cube missing or invalid depth | holding and reacquiring"
                     if time.monotonic() - lost_at >= TARGET_LOSS_TIMEOUT_S:
-                        arm.set_state(3)
-                        raise RuntimeError(
-                            "Square target lost; servo paused. Restart to reacquire."
-                        )
+                        samples.clear()
+                    if time.monotonic() - lost_at >= DETECTION_TIMEOUT_S:
+                        raise RuntimeError("Cube could not be reacquired within 30 seconds.")
                 elif time.monotonic() - detection_started_at >= DETECTION_TIMEOUT_S:
                     raise RuntimeError(
                         f"No valid square detected within {DETECTION_TIMEOUT_S:.0f} s"
                     )
 
+            if np.array_equal(servo_target, tcp_pose):
+                velocity.fill(0)
+            cv2.drawMarker(display, center, (255, 255, 0), cv2.MARKER_CROSS, 22, 2)
             result = arm.set_servo_cartesian(
                 servo_target.tolist(),
                 speed=servo_speed,

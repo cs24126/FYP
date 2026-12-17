@@ -16,6 +16,11 @@ IS_RADIAN = False
 # When False, the scripts will try connecting to ROBOT_IP first, and fall back to Mock if unreachable.
 USE_MOCK = True
 
+# D435i optical center in TCP coordinates (mm). Enter the optical frame's
+# measured mounting roll, pitch, yaw (degrees, Rz @ Ry @ Rx), or pass it to 11.
+CAMERA_MOUNT_XYZ_MM = (50.0, 0.0, 100.0)
+CAMERA_MOUNT_RPY_DEG = None
+
 # Motion Speeds & Accelerations (Safe lab defaults for FYP experiments)
 DEFAULT_JOINT_SPEED = 25.0       # deg/s
 DEFAULT_JOINT_ACC = 350.0        # deg/s^2
