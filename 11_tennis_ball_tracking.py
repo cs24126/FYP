@@ -22,7 +22,6 @@ STROKE = 5.0  # mm beyond first contact
 GAP = 10.0  # mm clearance before starting the gentle stroke
 CONTACT_SPEED = 25.0
 CONTACT_ACC = 150.0
-CONTRAST = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
 WINDOW = "Tennis ball | Q / Esc to stop"
 
 
@@ -80,10 +79,9 @@ def ball_center_from_depth(depth, camera, u, v, radius, base_up):
 
 
 def detect_ball(image, depth, camera, base_up):
-    """Outline image circles in amber and select one with tennis-ball size and depth."""
+    """Select a single circle with tennis-ball size and depth."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
-    enhanced = CONTRAST.apply(gray)
-    blurred = cv2.GaussianBlur(enhanced, (5, 5), 1.2)
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
     circles = cv2.HoughCircles(
         blurred, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
         param1=60, param2=24, minRadius=6, maxRadius=min(gray.shape) // 2,
@@ -93,7 +91,6 @@ def detect_ball(image, depth, camera, base_up):
     candidates = []
     reason = "Circle partly outside view"
     for u, v, radius in np.rint(circles[0]).astype(int):
-        cv2.circle(image, (u, v), radius, (0, 180, 255), 1, cv2.LINE_AA)
         if min(u, v, gray.shape[1]-1-u, gray.shape[0]-1-v) < radius-1:
             continue
         center, reason = ball_center_from_depth(depth, camera, u, v, radius, base_up)
