@@ -25,7 +25,7 @@ except ImportError as exc:
         "'python -m pip install -r requirements.txt'."
     ) from exc
 
-from config import CAMERA_MOUNT_XYZ_MM, WORKSPACE_LIMITS
+from config import CAMERA_MOUNT_XYZ_MM, DOWN_RPY, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -37,7 +37,6 @@ except (ImportError, OSError):
 
 # Tracking parameters (mm unless noted).
 HAND_HEIGHT_ABOVE_MM = 200.0
-DOWN_RPY = (180.0, 0.0, 0.0)  # TCP orientation in robot-base degrees
 MAX_TRACK_SPEED_MM_S = 120.0
 TRACK_SPEED_PER_MM = 2.0  # mm/s per mm of requested TCP correction
 SLOW_TCP_SPEED = 40.0

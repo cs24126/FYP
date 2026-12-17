@@ -18,6 +18,7 @@ USE_MOCK = True
 
 # D435i optical center and orientation relative to the gripper TCP.
 CAMERA_MOUNT_XYZ_MM = (80.0, 0.0, 100.0)
+DOWN_RPY = (180.0, 0.0, 0.0)  # Down-facing TCP in robot-base degrees
 CAMERA_MOUNT_RPY_DEG = (0.0, 0.0, 0.0)
 TENNIS_PUSHER_RADIUS_MM = 12.0  # Assumed horizontal radius at ball contact height.
 

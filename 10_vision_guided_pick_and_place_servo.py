@@ -20,7 +20,7 @@ import cv2
 import numpy as np
 
 from camera_calibration import rpy_to_matrix
-from config import CAMERA_MOUNT_XYZ_MM, FAST_TCP_SPEED, JOINT_READY_POSE, WORKSPACE_LIMITS
+from config import CAMERA_MOUNT_XYZ_MM, FAST_TCP_SPEED, DOWN_RPY, WORKSPACE_LIMITS
 from mock_xarm import MockXArmAPI
 from robot_utils import connect_robot, safe_shutdown
 
@@ -37,9 +37,9 @@ TARGET_DEPTH_MIN_M = 0.10
 TARGET_DEPTH_MAX_M = 2.0
 
 # Vertical acquisition stroke in robot-base mm.
-ACQUIRE_X_OFFSET_MM = 60.0
-ACQUIRE_Y_OFFSET_MM = 20.0
-ACQUIRE_Z_OFFSET_MM = -200.0
+ACQUIRE_X_OFFSET_MM = -20.0
+ACQUIRE_Y_OFFSET_MM = 35.0
+ACQUIRE_Z_OFFSET_MM = -105.0
 
 PLACE_BIN_XYZ = (300.0, -200.0, 70.0)
 PLACE_CLEARANCE_MM = 60.0
@@ -102,9 +102,7 @@ def move_tcp(arm, target_pose, speed, acceleration=300.0):
         x=float(target_pose[0]),
         y=float(target_pose[1]),
         z=float(target_pose[2]),
-        roll=float(target_pose[3]),
-        pitch=float(target_pose[4]),
-        yaw=float(target_pose[5]),
+        roll=DOWN_RPY[0], pitch=DOWN_RPY[1], yaw=DOWN_RPY[2],
         speed=float(speed),
         mvacc=float(acceleration),
         wait=True,
@@ -180,7 +178,9 @@ def verify_vacuum_off(arm):
 
 def validate_pick_place_waypoints(tracking_pose):
     """Align the TCP below the camera optical center and preflight all waypoints."""
-    approach = np.asarray(tracking_pose, dtype=float).copy()
+    tracking_pose = np.asarray(tracking_pose, dtype=float).copy()
+    tracking_pose[3:] = DOWN_RPY
+    approach = tracking_pose.copy()
     offset_base = rpy_to_matrix(*approach[3:]) @ CAMERA_MOUNT_XYZ_MM
     approach[:2] += offset_base[:2]
     acquire = approach.copy()
@@ -214,7 +214,7 @@ def validate_pick_place_waypoints(tracking_pose):
     return approach, acquire, retreat, place_approach, place_target
 
 
-def execute_pick_and_place(arm, tracking_pose):
+def execute_pick_and_place(arm, tracking_pose, start_pose):
     """Apply the requested acquisition offset, grasp, place, and return."""
     approach, acquire, retreat, place_approach, place_target = (
         validate_pick_place_waypoints(tracking_pose)
@@ -241,11 +241,7 @@ def execute_pick_and_place(arm, tracking_pose):
     time.sleep(0.5)
     move_tcp(arm, place_approach, speed=FAST_TCP_SPEED, acceleration=400.0)
 
-    result = arm.set_servo_angle(
-        angle=JOINT_READY_POSE, speed=50.0, wait=True
-    )
-    if result != 0:
-        raise RuntimeError(f"xArm failed to return to ready pose (code {result})")
+    move_tcp(arm, start_pose, speed=FAST_TCP_SPEED)
     print("[SUCCESS] Servo-guided pick-and-place completed.")
 
 
@@ -292,6 +288,13 @@ def main():
         tcp_pose = read_valid_tcp_pose(arm)
         if not within_workspace(tcp_pose):
             raise RuntimeError("Current TCP pose is outside WORKSPACE_LIMITS")
+        if np.max(np.abs((tcp_pose[3:] - DOWN_RPY + 180) % 360 - 180)) > 0.2:
+            print("[INFO] Aligning TCP straight down at its current XYZ.")
+            move_tcp(arm, tcp_pose, speed=10)
+            tcp_pose = read_valid_tcp_pose(arm)
+            if np.max(np.abs((tcp_pose[3:] - DOWN_RPY + 180) % 360 - 180)) > 0.2:
+                raise RuntimeError("TCP did not reach the downward orientation.")
+        start_pose = tcp_pose.copy()
         try:
             jacobian_ref, reference_depth_m, camera_ray_base = (
                 helpers.load_lateral_calibration(
@@ -382,6 +385,7 @@ def main():
             if not within_workspace(tcp_pose):
                 raise RuntimeError("Measured TCP pose left WORKSPACE_LIMITS")
             servo_target = tcp_pose.copy()
+            servo_target[3:] = DOWN_RPY
             servo_speed = SLOW_TCP_SPEED
             status = f"Squares: {len(squares)} | waiting for target"
 
@@ -462,7 +466,7 @@ def main():
                         reached_pose = tcp_pose.copy()
                         print("[INFO] Target marker reached and stable.")
                         hold_code = arm.set_servo_cartesian(
-                            tcp_pose.tolist(),
+                            servo_target.tolist(),
                             speed=SLOW_TCP_SPEED,
                             is_radian=False,
                             is_tool_coord=False,
@@ -498,7 +502,7 @@ def main():
                         command_xyz = tcp_pose[:3] + step
                         if within_workspace(command_xyz):
                             servo_target = np.concatenate(
-                                (command_xyz, tcp_pose[3:6])
+                                (command_xyz, DOWN_RPY)
                             )
                         else:
                             status = "Limited target outside workspace; holding"
@@ -518,7 +522,7 @@ def main():
                         f"No valid square detected within {DETECTION_TIMEOUT_S:.0f} s"
                     )
 
-            if np.array_equal(servo_target, tcp_pose):
+            if np.array_equal(servo_target[:3], tcp_pose[:3]):
                 velocity.fill(0)
             cv2.drawMarker(display, center, (255, 255, 0), cv2.MARKER_CROSS, 22, 2)
             result = arm.set_servo_cartesian(
@@ -564,7 +568,7 @@ def main():
         if state_code != 0:
             raise RuntimeError(f"Could not re-enable position mode (code {state_code})")
         verify_vacuum_off(arm)
-        execute_pick_and_place(arm, read_valid_tcp_pose(arm))
+        execute_pick_and_place(arm, read_valid_tcp_pose(arm), start_pose)
 
     except KeyboardInterrupt:
         print("\n[INFO] Stopped by user.")

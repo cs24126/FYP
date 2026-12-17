@@ -78,27 +78,60 @@ def ball_center_from_depth(depth, camera, u, v, radius, base_up):
     return ray * median, ""
 
 
+def silhouette_circles(blurred):
+    """Fit circles to bright, filled silhouettes on a darker surface."""
+    _, mask = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    circles = []
+    for contour in contours:
+        (x, y), radius = cv2.minEnclosingCircle(contour)
+        area = cv2.contourArea(contour)
+        if radius < 6 or area < 0.76 * np.pi * radius**2:
+            continue
+        perimeter = cv2.arcLength(contour, True)
+        if 4 * np.pi * area < 0.68 * perimeter**2:
+            continue
+        circles.append((round(x), round(y), round(radius)))
+    return circles
+
+
 def detect_ball(image, depth, camera, base_up):
-    """Select a single circle with tennis-ball size and depth."""
+    """Confirm a circular silhouette using aligned metric depth."""
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     blurred = cv2.GaussianBlur(gray, (5, 5), 1.2)
-    circles = cv2.HoughCircles(
-        blurred, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
-        param1=60, param2=24, minRadius=6, maxRadius=min(gray.shape) // 2,
-    )
-    if circles is None:
-        return None, "Looking for a circular outline"
     candidates = []
-    reason = "Circle partly outside view"
-    for u, v, radius in np.rint(circles[0]).astype(int):
-        if min(u, v, gray.shape[1]-1-u, gray.shape[0]-1-v) < radius-1:
-            continue
-        center, reason = ball_center_from_depth(depth, camera, u, v, radius, base_up)
-        if center is not None:
-            candidates.append((center, (u, v), radius))
+    visible = []
+    reason = "Looking for a circular silhouette"
+    for source in ("silhouette", "edges"):
+        if source == "silhouette":
+            circles = silhouette_circles(blurred)
+        else:
+            edges = cv2.HoughCircles(
+                blurred, cv2.HOUGH_GRADIENT, dp=1.2, minDist=20,
+                param1=60, param2=24, minRadius=6, maxRadius=min(gray.shape) // 2,
+            )
+            circles = [] if edges is None else np.rint(edges[0]).astype(int)
+        for u, v, radius in circles:
+            if min(u, v, gray.shape[1]-1-u, gray.shape[0]-1-v) < radius-1:
+                continue
+            center, why = ball_center_from_depth(depth, camera, u, v, radius, base_up)
+            if center is not None:
+                candidates.append((center, (u, v), radius))
+            elif not any(np.hypot(u-x, v-y) < 0.5 * radius for x, y in visible):
+                visible.append((u, v))
+                if len(visible) == 1:
+                    reason = why
+        if candidates:
+            break
     if len(candidates) == 1:
         return candidates[0], ""
-    return None, "Multiple ball candidates" if candidates else reason
+    if len(candidates) > 1:
+        return None, "Multiple depth-confirmed circles"
+    if len(visible) == 1:
+        cv2.drawMarker(image, visible[0], (255, 255, 255), cv2.MARKER_CROSS, 10, 1)
+    return None, reason
 
 
 def estimate_motion(samples):
